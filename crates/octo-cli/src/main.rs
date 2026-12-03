@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use octo_core::{Blackboard, MeshConfig, MeshRouter, RouteRequest};
-use serde::Deserialize;
+use octo_core::{Blackboard, MeshConfig, MeshRouter, RequestMode, RouteRequest, RouteResult};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,9 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{error, info};
 
 mod backup;
+mod jobs;
 mod workspace;
+use jobs::Jobs;
 use workspace::Workspace;
 
 const DEFAULT_CONFIG_TOML: &str = include_str!("../../../octomesh.toml.example");
@@ -64,7 +66,8 @@ enum Commands {
         /// Prompt or task instructions
         prompt: String,
 
-        /// Identity of calling agent (defaults to $OCTOMESH_DEFAULT_CALLER or 'human-cli')
+        /// Identity of calling agent (defaults to $OCTOMESH_DEFAULT_CALLER or 'human-cli').
+        /// The last entry in $OCTOMESH_CALLER_CHAIN takes precedence when present.
         #[arg(long)]
         caller: Option<String>,
 
@@ -79,7 +82,24 @@ enum Commands {
         /// Instruct target agent to operate in strict read-only / audit mode
         #[arg(long)]
         readonly: bool,
+
+        /// Execution mode. Agent mode returns a job id for polling.
+        #[arg(long, default_value = "quick", value_parser = ["quick", "agent"])]
+        mode: String,
+
+        /// Explicit working directory for the native agent
+        #[arg(long)]
+        working_dir: Option<PathBuf>,
     },
+
+    /// Poll, fetch or cancel a detached agent job
+    Job {
+        #[command(subcommand)]
+        command: JobCommand,
+    },
+
+    #[command(hide = true)]
+    RunJob { directory: PathBuf },
 
     /// Send an async message to a peer, role members, or '*' (broadcast)
     Send {
@@ -124,6 +144,13 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum JobCommand {
+    Status { job_id: String },
+    Result { job_id: String },
+    Cancel { job_id: String },
+}
+
+#[derive(Subcommand)]
 enum WorkspaceCommand {
     /// Create the shared files and exports directories
     Init,
@@ -157,7 +184,10 @@ fn resolve_paths(config_arg: Option<PathBuf>, db_arg: Option<PathBuf>) -> (PathB
 
     let (config_path, global_dir_used) = if let Some(explicit) = config_arg {
         (explicit, None)
-    } else if local_cfg.exists() {
+    } else if local_cfg.exists()
+        && !(std::env::var_os("OCTOMESH_DEPTH").is_some()
+            && std::env::var_os("OCTOMESH_CONFIG").is_some())
+    {
         (local_cfg, None)
     } else if let Ok(env_cfg) = std::env::var("OCTOMESH_CONFIG") {
         let p = PathBuf::from(env_cfg);
@@ -239,6 +269,8 @@ async fn main() -> Result<()> {
             depth,
             include_diff,
             readonly,
+            mode,
+            working_dir,
         } => {
             let (cfg_path, db_path) = resolve_paths(cli.config, cli.db);
             let resolved_caller = caller
@@ -254,10 +286,31 @@ async fn main() -> Result<()> {
                     depth,
                     include_diff,
                     readonly,
+                    mode: if mode == "agent" {
+                        RequestMode::Agent
+                    } else {
+                        RequestMode::Quick
+                    },
+                    working_dir,
                 },
             )
             .await
         }
+        Commands::Job { command } => {
+            let (_, db) = resolve_paths(cli.config, cli.db);
+            let jobs = Jobs::new(&db.canonicalize().unwrap_or(db));
+            let value = match command {
+                JobCommand::Status { job_id } => serde_json::to_value(jobs.status(&job_id)?)?,
+                JobCommand::Result { job_id } => {
+                    let (status, outcome) = jobs.result(&job_id)?;
+                    json!({"status": status, "outcome": outcome})
+                }
+                JobCommand::Cancel { job_id } => serde_json::to_value(jobs.cancel(&job_id)?)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
+        Commands::RunJob { directory } => jobs::run(&directory).await,
         Commands::Send {
             target,
             message,
@@ -415,19 +468,99 @@ fn cmd_status(config_path: &Path, db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_ask(config_path: &Path, db_path: &Path, req: RouteRequest) -> Result<()> {
-    let config = MeshConfig::load_from_path(config_path)?;
+fn mesh_router(config_path: &Path, db_path: &Path, cwd: &Path) -> Result<MeshRouter> {
+    let mut config = MeshConfig::load_from_path(config_path)?;
     let board = Blackboard::open(db_path)?;
-    let cwd = std::env::current_dir()?;
     let (min_depth, ancestors) = env_router_context();
-    let router = MeshRouter::new(config, board, cwd).with_env_context(min_depth, ancestors);
+    let runner_dir = if min_depth > 0 {
+        std::env::var_os("OCTOMESH_RUNNER_DIR").map(PathBuf::from)
+    } else {
+        None
+    }
+    .or_else(|| config.adapter_runner_dir.as_ref().map(|dir| cwd.join(dir)))
+    .unwrap_or_else(|| cwd.to_owned());
+    config.adapter_runner_dir = Some(runner_dir.clone());
+    Ok(MeshRouter::new(config, board, cwd)
+        .with_env_context(min_depth, ancestors)
+        .with_callback_env(std::collections::HashMap::from([
+            (
+                "OCTOMESH_CONFIG".into(),
+                config_path.canonicalize()?.to_string_lossy().into_owned(),
+            ),
+            (
+                "OCTOMESH_DB".into(),
+                db_path.canonicalize()?.to_string_lossy().into_owned(),
+            ),
+            (
+                "OCTOMESH_RUNNER_DIR".into(),
+                runner_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "OCTOMESH_BIN".into(),
+                std::env::current_exe()?.to_string_lossy().into_owned(),
+            ),
+        ])))
+}
 
-    let res = router.route(req).await?;
-    println!(
-        "[octo] resolved_peer={} adapter={} task_id={}\n",
-        res.resolved_peer, res.adapter, res.task_id
-    );
-    println!("{}", res.output);
+struct AskRuntime<'a> {
+    router: MeshRouter,
+    config: &'a Path,
+    db: PathBuf,
+    cwd: &'a Path,
+    jobs: Jobs,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AskResult {
+    Quick(RouteResult),
+    Agent(jobs::JobStatus),
+}
+
+impl<'a> AskRuntime<'a> {
+    fn new(config: &'a Path, db: &Path, cwd: &'a Path) -> Result<Self> {
+        let router = mesh_router(config, db, cwd)?;
+        let db = db.canonicalize()?;
+        let jobs = Jobs::new(&db);
+        Ok(Self {
+            router,
+            config,
+            db,
+            cwd,
+            jobs,
+        })
+    }
+
+    async fn dispatch(&self, mut req: RouteRequest) -> Result<AskResult> {
+        if let Some(peer) = env_router_context().1.last() {
+            req.caller.clone_from(peer);
+        }
+        req.readonly |= std::env::var("OCTOMESH_READONLY").as_deref() == Ok("1");
+        match req.effective_mode() {
+            RequestMode::Quick => Ok(AskResult::Quick(self.router.route(req).await?)),
+            RequestMode::Agent => Ok(AskResult::Agent(self.jobs.submit(
+                &self.router,
+                self.config,
+                &self.db,
+                self.cwd,
+                req,
+            )?)),
+        }
+    }
+}
+
+async fn cmd_ask(config_path: &Path, db_path: &Path, req: RouteRequest) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let runtime = AskRuntime::new(config_path, db_path, &cwd)?;
+    match runtime.dispatch(req).await? {
+        AskResult::Quick(res) => {
+            println!(
+                "[octo] resolved_peer={} adapter={} task_id={}\n{}",
+                res.resolved_peer, res.adapter, res.task_id, res.output
+            );
+        }
+        AskResult::Agent(status) => println!("{}", serde_json::to_string_pretty(&status)?),
+    }
     Ok(())
 }
 
@@ -518,12 +651,9 @@ struct JsonRpcRequest {
 }
 
 async fn cmd_mcp_serve(config_path: &Path, db_path: &Path) -> Result<()> {
-    let config = MeshConfig::load_from_path(config_path)?;
-    let board = Blackboard::open(db_path)?;
     let cwd = std::env::current_dir()?;
     let workspace = active_workspace(&cwd);
-    let (min_depth, ancestors) = env_router_context();
-    let router = MeshRouter::new(config, board, cwd).with_env_context(min_depth, ancestors);
+    let runtime = AskRuntime::new(config_path, db_path, &cwd)?;
 
     info!(
         config = %config_path.display(),
@@ -561,7 +691,7 @@ async fn cmd_mcp_serve(config_path: &Path, db_path: &Path) -> Result<()> {
         };
 
         let response = handle_mcp_request(
-            &router,
+            &runtime,
             workspace.as_ref(),
             req_id,
             &req.method,
@@ -583,7 +713,7 @@ async fn write_json_line(stdout: &mut io::Stdout, payload: &Value) -> Result<()>
 }
 
 async fn handle_mcp_request(
-    router: &MeshRouter,
+    runtime: &AskRuntime<'_>,
     workspace: Option<&Workspace>,
     id: Value,
     method: &str,
@@ -651,20 +781,25 @@ async fn handle_mcp_request(
                     },
                     {
                         "name": "mesh_ask",
-                        "description": "Delegate a coding task, question, or read-only review to another peer (claude, codex, vibe, agy) or role chain (coder, reviewer, fast, demo) with automatic rate-limit/timeout failover.",
+                        "description": "Delegate to a peer or role with failover. Agent mode returns a job id for polling.",
                         "inputSchema": {
                             "type": "object",
                             "required": ["target", "prompt", "caller"],
                             "properties": {
                                 "target": { "type": "string", "description": "Configured peer name (including D-Bus window peers) or role ('coder', 'reviewer', 'fast', 'demo')" },
                                 "prompt": { "type": "string", "description": "Task instructions or review request" },
-                                "caller": { "type": "string", "description": "Your own peer/agent identifier to prevent self-invocation loops" },
+                                "caller": { "type": "string", "description": "Your own peer/agent identifier to prevent self-invocation loops. The last entry in OCTOMESH_CALLER_CHAIN takes precedence when present." },
                                 "depth": { "type": "integer", "default": 1, "description": "Current delegation hop depth (increment by 1 when forwarding)" },
                                 "include_diff": { "type": "boolean", "default": false, "description": "Include git status and truncated git diff in context" },
-                                "readonly": { "type": "boolean", "default": false, "description": "Enforce read-only review mode without file edits" }
+                                "readonly": { "type": "boolean", "default": false, "description": "Force quick read-only mode" },
+                                "mode": { "type": "string", "enum": ["quick", "agent"], "default": "quick" },
+                                "working_dir": { "type": "string", "description": "Existing working directory. Required in agent mode." }
                             }
                         }
                     },
+                    job_tool("mesh_job_status", "Poll a detached agent job."),
+                    job_tool("mesh_job_result", "Fetch a detached agent job's final result or current status."),
+                    job_tool("mesh_job_cancel", "Request cancellation of a detached agent job."),
                     {
                         "name": "mesh_handoff",
                         "description": "Record a structured task checkpoint/summary to the SQLite blackboard so another terminal or agent can resume seamlessly.",
@@ -709,7 +844,7 @@ async fn handle_mcp_request(
                 ]
             }
         }),
-        "tools/call" => handle_tool_call(router, workspace, id, params).await,
+        "tools/call" => handle_tool_call(runtime, workspace, id, params).await,
         _ => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -721,12 +856,26 @@ async fn handle_mcp_request(
     }
 }
 
+fn job_tool(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "required": ["job_id"],
+            "properties": {"job_id": {"type": "string"}},
+            "additionalProperties": false
+        }
+    })
+}
+
 async fn handle_tool_call(
-    router: &MeshRouter,
+    runtime: &AskRuntime<'_>,
     workspace: Option<&Workspace>,
     id: Value,
     params: &Value,
 ) -> Value {
+    let router = &runtime.router;
     let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params
         .get("arguments")
@@ -788,32 +937,79 @@ async fn handle_tool_call(
             } else {
                 raw_caller.to_string()
             };
-            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let depth = match args
+                .get("depth")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+            {
+                Ok(depth) => depth.unwrap_or(1),
+                Err(_) => return mcp_text_result(id, "Invalid depth".into(), true),
+            };
             let include_diff = args
                 .get("include_diff")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let readonly = args
-                .get("readonly")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let readonly = match args.get("readonly") {
+                None => false,
+                Some(value) => match value.as_bool() {
+                    Some(value) => value,
+                    None => return mcp_text_result(id, "Invalid readonly".into(), true),
+                },
+            };
 
-            match router
-                .route(RouteRequest {
+            let mode = match args
+                .get("mode")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+            {
+                Ok(mode) => mode.unwrap_or_default(),
+                Err(_) => {
+                    return mcp_text_result(id, "Invalid mode. Use quick or agent.".into(), true)
+                }
+            };
+            let working_dir = match args.get("working_dir") {
+                None => None,
+                Some(dir) => match dir.as_str() {
+                    Some(dir) => Some(PathBuf::from(dir)),
+                    None => return mcp_text_result(id, "Invalid working_dir".into(), true),
+                },
+            };
+            match runtime
+                .dispatch(RouteRequest {
                     target,
                     prompt,
                     caller,
                     depth,
                     include_diff,
                     readonly,
+                    mode,
+                    working_dir,
                 })
                 .await
             {
                 Ok(res) => {
-                    let body = serde_json::to_string_pretty(&res).unwrap_or(res.output);
+                    let body = serde_json::to_string_pretty(&res).unwrap_or_default();
                     mcp_text_result(id, body, false)
                 }
                 Err(e) => mcp_text_result(id, format!("mesh_ask failed: {e}"), true),
+            }
+        }
+        "mesh_job_status" | "mesh_job_result" | "mesh_job_cancel" => {
+            let job_id = args.get("job_id").and_then(Value::as_str).unwrap_or("");
+            let reply = (|| -> Result<Value> {
+                let jobs = &runtime.jobs;
+                Ok(match tool_name {
+                    "mesh_job_status" => serde_json::to_value(jobs.status(job_id)?)?,
+                    "mesh_job_cancel" => serde_json::to_value(jobs.cancel(job_id)?)?,
+                    _ => {
+                        let (status, outcome) = jobs.result(job_id)?;
+                        json!({"status": status, "outcome": outcome})
+                    }
+                })
+            })();
+            match reply {
+                Ok(value) => mcp_text_result(id, value.to_string(), false),
+                Err(e) => mcp_text_result(id, format!("{tool_name} failed: {e}"), true),
             }
         }
         "mesh_handoff" => {

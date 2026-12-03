@@ -2,6 +2,12 @@
 max_depth = 2
 default_cooldown_secs = 300
 adapter_runner = ["uv", "run", "--project", "adapters", "python", "-m", "octomesh_adapters.runner"]
+# Set this when starting the mesh outside the OctoMesh checkout.
+# adapter_runner_dir = "/absolute/path/to/octomesh-cli"
+agent_timeout_secs = 5400
+deny_paths = []
+# Run each agent attempt in a transient systemd user scope with this memory limit.
+# agent_memory_max = "8G"
 
 [roles]
 coder = ["codex", "claude", "agy", "vibe"]
@@ -19,8 +25,11 @@ cooldown_secs = 300
 [peers.codex]
 adapter = "codex"
 command = "codex"
+model = "gpt-6.2-sol"
 timeout_secs = 180
 cooldown_secs = 180
+# agent_timeout_secs = 3600
+# agent_args = ["--color", "never"]
 
 [peers.vibe]
 adapter = "vibe"

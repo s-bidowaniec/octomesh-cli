@@ -1,0 +1,109 @@
+# Native agent jobs
+
+Use quick mode for a synchronous answer or review. On Unix, send the
+following arguments to `mesh_ask` to run a longer job in the peer's own
+CLI harness.
+
+```json
+{
+  "target": "coder",
+  "prompt": "Run the tests and commit the fix in this worktree.",
+  "caller": "human",
+  "depth": 1,
+  "mode": "agent",
+  "working_dir": "/absolute/path/to/allowed-worktree"
+}
+```
+
+The working directory must exist. Relative paths resolve from the
+submitting OctoMesh process's current directory. Each attempt starts the
+native CLI there. The adapter runner has its own directory, which defaults
+to the mesh's startup directory. Set `adapter_runner_dir` if the adapter
+installation is somewhere else.
+
+`mesh_ask` returns the `job_id` and the initial state immediately. Pass
+`{"job_id":"<id>"}` to `mesh_job_status` or `mesh_job_result`. A result
+request returns the current status and a null `outcome` until the job
+finishes. A successful outcome includes the resolved peer, its response,
+and the attempts. The job ID also serves as the task ID in the blackboard.
+
+Call `mesh_job_cancel` with the same ID to request cancellation. Poll for
+`cancelled` or another terminal state if the job completed concurrently.
+Cancelling or timing out an attempt terminates its process group. With
+`agent_memory_max` configured, OctoMesh also stops the attempt's systemd
+user scope. Processes that detach from both can outlive that attempt.
+Each delegated job has its own ID and cancellation lifecycle.
+
+For the default state DB, files live in `.octomesh/state.db.jobs/<id>/`.
+For a custom DB outside `.octomesh/`, the job directory is in a
+`.octomesh/` subdirectory next to that DB. `status.json` holds the state,
+`events.jsonl` records peer attempts and their outcomes, and `result.json`
+holds the final response or error. These files are local to the host.
+An interrupted worker is reported on the next poll. Any result it already
+published remains available. The peer reservation expires after its attempt
+timeout and cleanup grace period.
+
+## Routing and filesystem access
+
+- Role routing honours caller and ancestor exclusions, active peer
+  reservations, and cooldowns. Agent mode skips D-Bus peers. On a vendor
+  error or timeout, the next eligible peer receives the same instructions.
+  Any edits made by an earlier attempt remain in the working directory.
+- For nested calls, register `octo mcp-serve` in the vendor's MCP settings
+  or have the agent invoke `"$OCTOMESH_BIN" ask …` from its shell. Preserve
+  the inherited environment when launching the MCP server or CLI. The
+  router propagates the config, state DB, current peer, ancestors, and
+  depth even when the child agent uses a different working directory.
+  The last entry in `OCTOMESH_CALLER_CHAIN` overrides both CLI `--caller`
+  and MCP `caller` when the chain has entries.
+  The vendor's native MCP settings and project trust still apply.
+- `deny_paths` contains absolute paths. OctoMesh rejects a working
+  directory inside a denied path, resolving symlinks before the check.
+  It adds the same paths to the prompt as hard rules. Native agent
+  processes run with the local user's permissions. Enforcing a deny list
+  at filesystem access time requires host-level isolation.
+- `readonly: true` forces quick mode and the short timeout. The native
+  adapters choose their read-only permissions and omit custom CLI
+  arguments for those requests. Callbacks inherit the read-only setting.
+  D-Bus reviews retain their prompt-based read-only instructions.
+
+## Vendor CLI options
+
+| Peer | Verified agent flags |
+|---|---|
+| Codex | `codex -a never exec -s danger-full-access -m <model>`. The default agent model is `gpt-6.2-sol`. |
+| Claude Code | `claude -p … --permission-mode bypassPermissions`. |
+| Mistral Vibe | `vibe --prompt … --trust --agent auto-approve --auto-approve`. |
+| Antigravity | `agy --print … --mode auto --dangerously-skip-permissions`. |
+
+These are the defaults verified with the installed CLIs' help. Set
+`model` under a peer to select a native model. `args` applies to quick
+mode and `agent_args` applies to agent mode. Use `agent_args` for
+installation-specific options confirmed by your CLI. Keep workspace
+selection in the request's `working_dir`.
+
+## Example agent configuration
+
+Add these keys to the top-level section of the existing
+`/path/to/workspace/octomesh.toml`, before `[roles]`.
+
+```toml
+agent_timeout_secs = 5400
+deny_paths = ["/path/to/protected-worktree"]
+# Optional, when a systemd user manager is available
+# agent_memory_max = "8G"
+```
+
+Add these keys within the existing `[peers.codex]` section.
+
+```toml
+model = "gpt-6.2-sol"
+# Optional per-peer override
+# agent_timeout_secs = 3600
+```
+
+Keep the existing runner entry point, roles, and quick `timeout_secs`
+values. Agent timeouts apply per attempt and include a short supervisor
+grace period for returning the adapter response. A role can take longer
+than one attempt when it fails over. Supplying `agent_memory_max` enables
+`systemd-run --user --scope -p MemoryMax=…` for agent attempts.

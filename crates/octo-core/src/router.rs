@@ -1,13 +1,14 @@
 use crate::config::MeshConfig;
-use crate::db::{Blackboard, DbError, PeerHealth};
-use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse};
+use crate::db::{Blackboard, DbError, PeerHealth, TaskHistoryRow};
+use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{info, warn};
@@ -35,24 +36,30 @@ pub enum MeshError {
 
     #[error("Adapter subprocess error: {0}")]
     Subprocess(String),
+
+    #[error("Invalid agent request: {0}")]
+    InvalidRequest(String),
+
+    #[error("Agent job cancelled")]
+    Cancelled,
 }
 
-/// Maskuje wartości sekretów z `env` (klucze typu *_KEY / *_TOKEN / SECRET / PASSWORD)
-/// w tekście, który może trafić do logów, SQLite (last_error / task_history) lub odpowiedzi
-/// — stderr CLI potrafi echo'ować klucze API.
+/// Mask known environment credentials in adapter output and task history.
 fn redact_secrets(text: &str, env: &HashMap<String, String>) -> String {
-    let mut out = text.to_string();
-    for (key, val) in env {
-        let k = key.to_uppercase();
-        let sensitive = k.contains("KEY")
-            || k.contains("TOKEN")
-            || k.contains("SECRET")
-            || k.contains("PASSWORD");
-        if sensitive && val.len() >= 8 {
-            out = out.replace(val.as_str(), "***");
-        }
-    }
-    out
+    let mut values: Vec<&str> = env
+        .iter()
+        .filter_map(|(key, value)| {
+            let key = key.to_ascii_uppercase();
+            let sensitive = ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+                .iter()
+                .any(|marker| key.contains(marker));
+            (sensitive && value.len() >= 8).then_some(value.as_str())
+        })
+        .collect();
+    values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    values
+        .into_iter()
+        .fold(text.to_owned(), |out, value| out.replace(value, "***"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +78,20 @@ pub struct RouteRequest {
     pub depth: u32,
     pub include_diff: bool,
     pub readonly: bool,
+    #[serde(default)]
+    pub mode: RequestMode,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+}
+
+impl RouteRequest {
+    pub fn effective_mode(&self) -> RequestMode {
+        if self.readonly {
+            RequestMode::Quick
+        } else {
+            self.mode
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +110,54 @@ pub struct MeshRouter {
     working_dir: PathBuf,
     min_depth: u32,
     ancestors: Vec<String>,
+    callback_env: HashMap<String, String>,
+}
+
+pub struct AgentRun<'a> {
+    pub job_id: &'a str,
+    pub directory: &'a Path,
+}
+
+impl AgentRun<'_> {
+    fn cancelled(&self) -> bool {
+        self.directory.join("cancel").exists()
+    }
+
+    async fn wait_for_cancel(&self) {
+        while !self.cancelled() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn log(&self, peer: &str, event: &str) {
+        let result = (|| -> std::io::Result<()> {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.directory.join("events.jsonl"))?;
+            writeln!(
+                log,
+                "{}",
+                serde_json::json!({"time": chrono::Utc::now(), "peer": peer, "event": event})
+            )
+        })();
+        if let Err(err) = result {
+            warn!(job_id = %self.job_id, %peer, %event, %err, "Failed writing job log");
+        }
+    }
+}
+
+// Resolve existing symlink components even when the tail of a denied path is absent.
+fn canonical_deny_path(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(err);
+            };
+            Ok(canonical_deny_path(parent)?.join(name))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 impl MeshRouter {
@@ -101,7 +170,13 @@ impl MeshRouter {
             working_dir: working_dir.into(),
             min_depth: 0,
             ancestors: Vec::new(),
+            callback_env: HashMap::new(),
         }
+    }
+
+    pub fn with_callback_env(mut self, env: HashMap<String, String>) -> Self {
+        self.callback_env = env;
+        self
     }
 
     pub fn with_env_context(mut self, min_depth: u32, ancestors: Vec<String>) -> Self {
@@ -118,8 +193,7 @@ impl MeshRouter {
         &self.board
     }
 
-    pub async fn route(&self, req: RouteRequest) -> Result<RouteResult, MeshError> {
-        // 1. Anti-loop guard: check depth (honoring inherited process depth)
+    fn candidates(&self, req: &RouteRequest) -> Result<Vec<String>, MeshError> {
         let effective_depth = req.depth.max(self.min_depth);
         if effective_depth > self.config.max_depth {
             return Err(MeshError::MaxDepthExceeded {
@@ -128,7 +202,6 @@ impl MeshRouter {
             });
         }
 
-        // 2. Anti-loop guard: reject direct self-invocation or ancestor cycle
         if !req.caller.is_empty() && req.caller == req.target {
             return Err(MeshError::SelfInvocation {
                 caller: req.caller.clone(),
@@ -140,20 +213,104 @@ impl MeshRouter {
             });
         }
 
-        // 3. Resolve target to peer list (either single peer or role chain)
-        let candidates = self
-            .config
+        self.config
             .resolve_candidates(&req.target)
-            .ok_or_else(|| MeshError::UnknownTarget(req.target.clone()))?;
+            .ok_or_else(|| MeshError::UnknownTarget(req.target.clone()))
+    }
+
+    pub fn validate_request(&self, req: &RouteRequest) -> Result<PathBuf, MeshError> {
+        let candidates = self.candidates(req)?;
+        if req.effective_mode() == RequestMode::Agent
+            && !candidates.iter().any(|peer| {
+                peer != &req.caller
+                    && !self.ancestors.contains(peer)
+                    && self.config.peers[peer].adapter != "dbus"
+            })
+        {
+            return Err(MeshError::InvalidRequest(
+                "no eligible agent peer in target".into(),
+            ));
+        }
+        let Some(dir) = &req.working_dir else {
+            if req.effective_mode() == RequestMode::Agent {
+                return Err(MeshError::InvalidRequest("working_dir is required".into()));
+            }
+            return Ok(self.working_dir.clone());
+        };
+        if dir.as_os_str().is_empty() {
+            return Err(MeshError::InvalidRequest("working_dir is empty".into()));
+        }
+        let requested = self.working_dir.join(dir);
+        if self
+            .config
+            .deny_paths
+            .iter()
+            .any(|denied| requested.starts_with(denied))
+        {
+            return Err(MeshError::InvalidRequest("working_dir is denied".into()));
+        }
+        let dir = requested.canonicalize().map_err(|err| {
+            MeshError::InvalidRequest(format!("cannot resolve working_dir: {err}"))
+        })?;
+        if !dir.is_dir() || dir.to_str().is_none() {
+            return Err(MeshError::InvalidRequest(
+                "working_dir must be a directory with a UTF-8 path".into(),
+            ));
+        }
+        for denied in &self.config.deny_paths {
+            let resolved = canonical_deny_path(denied).map_err(|err| {
+                MeshError::InvalidRequest(format!("cannot resolve deny_paths entry: {err}"))
+            })?;
+            if dir.starts_with(denied) || dir.starts_with(&resolved) {
+                return Err(MeshError::InvalidRequest("working_dir is denied".into()));
+            }
+        }
+        Ok(dir)
+    }
+
+    pub async fn route(&self, req: RouteRequest) -> Result<RouteResult, MeshError> {
+        self.route_inner(req, None).await
+    }
+
+    pub async fn route_agent(
+        &self,
+        req: RouteRequest,
+        run: AgentRun<'_>,
+    ) -> Result<RouteResult, MeshError> {
+        self.route_inner(req, Some(run)).await
+    }
+
+    async fn route_inner(
+        &self,
+        req: RouteRequest,
+        run: Option<AgentRun<'_>>,
+    ) -> Result<RouteResult, MeshError> {
+        let working_dir = self.validate_request(&req)?;
+        let mode = req.effective_mode();
+        if (mode == RequestMode::Agent) != run.is_some() {
+            return Err(MeshError::InvalidRequest(
+                "agent mode requires a job worker".into(),
+            ));
+        }
+        let candidates = self.candidates(&req)?;
+        let effective_depth = req.depth.max(self.min_depth);
 
         let mut attempts = Vec::new();
-        let task_id = Uuid::new_v4().to_string();
+        let task_id = run
+            .as_ref()
+            .map_or_else(|| Uuid::new_v4().to_string(), |run| run.job_id.to_owned());
 
-        for peer_name in candidates {
+        for (index, peer_name) in candidates.into_iter().enumerate() {
+            if run.as_ref().is_some_and(AgentRun::cancelled) {
+                return Err(MeshError::Cancelled);
+            }
             // Also prevent self-delegation or ancestor loop when target was a role
             if (!req.caller.is_empty() && peer_name == req.caller)
                 || self.ancestors.iter().any(|a| a == &peer_name)
             {
+                if let Some(run) = &run {
+                    run.log(&peer_name, "skipped_caller_or_ancestor");
+                }
                 attempts.push(PeerAttempt {
                     peer: peer_name,
                     skipped_cooldown: false,
@@ -163,27 +320,42 @@ impl MeshRouter {
                 continue;
             }
 
-            if !self.board.is_peer_available(&peer_name)? {
-                info!(peer = %peer_name, "Peer is currently on cooldown; skipping");
+            let peer_cfg = &self.config.peers[&peer_name];
+            if mode == RequestMode::Agent && peer_cfg.adapter == "dbus" {
+                if let Some(run) = &run {
+                    run.log(&peer_name, "skipped_dbus");
+                }
+                attempts.push(PeerAttempt {
+                    peer: peer_name,
+                    skipped_cooldown: false,
+                    status: None,
+                    detail: "D-Bus peers support quick mode only".into(),
+                });
+                continue;
+            }
+            let timeout_secs = self.config.timeout_for(peer_cfg, mode);
+            let Some(lease) = self.board.claim_peer(&peer_name, timeout_secs + 30)? else {
+                info!(peer = %peer_name, "Peer is busy or on cooldown; skipping");
+                if let Some(run) = &run {
+                    run.log(&peer_name, "skipped_busy_or_cooldown");
+                }
                 attempts.push(PeerAttempt {
                     peer: peer_name,
                     skipped_cooldown: true,
                     status: None,
-                    detail: "Peer on active cooldown".to_string(),
+                    detail: "Peer busy or on active cooldown".to_string(),
                 });
                 continue;
-            }
-
-            let peer_cfg = match self.config.peers.get(&peer_name) {
-                Some(cfg) => cfg,
-                None => continue,
             };
 
-            self.board
-                .set_peer_health(&peer_name, PeerHealth::Busy, None, None)?;
-
             let mut env = peer_cfg.env.clone();
+            env.extend(self.callback_env.clone());
+            env.insert("OCTOMESH_DEFAULT_CALLER".to_string(), peer_name.clone());
             env.insert("OCTOMESH_DEPTH".to_string(), effective_depth.to_string());
+            env.insert(
+                "OCTOMESH_READONLY".to_string(),
+                u8::from(req.readonly).to_string(),
+            );
             let mut chain = self.ancestors.clone();
             if !req.caller.is_empty() && !chain.iter().any(|c| c == &req.caller) {
                 chain.push(req.caller.clone());
@@ -201,29 +373,62 @@ impl MeshRouter {
                 depth: effective_depth,
                 include_diff: req.include_diff,
                 readonly: req.readonly,
-                timeout_secs: peer_cfg.timeout_secs,
+                mode,
+                deny_paths: self
+                    .config
+                    .deny_paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+                model: peer_cfg.model.clone(),
+                timeout_secs,
                 command: peer_cfg.command.clone(),
-                args: peer_cfg.args.clone(),
+                args: match mode {
+                    RequestMode::Agent => peer_cfg.agent_args.clone(),
+                    RequestMode::Quick => peer_cfg.args.clone(),
+                },
                 env,
-                working_dir: self.working_dir.to_string_lossy().to_string(),
+                working_dir: working_dir.to_string_lossy().to_string(),
             };
 
-            let resp = self.invoke_adapter(&adapter_req).await;
+            if let Some(run) = &run {
+                run.log(&peer_name, "started");
+            }
+            let resp = self.invoke_adapter(&adapter_req, run.as_ref(), index).await;
+            let mut secrets: HashMap<_, _> = std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    Some((key.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect();
+            secrets.extend(adapter_req.env.clone());
+            let preview = redact_secrets(&req.prompt, &secrets);
+            if let Some(run) = &run {
+                let event = match &resp {
+                    Ok(response) => format!("{:?}", response.status),
+                    Err(MeshError::Cancelled) => "cancelled".into(),
+                    Err(_) => "subprocess_error".into(),
+                };
+                run.log(&peer_name, &event);
+            }
+
+            let record = |status: &str, error_message: Option<&str>| {
+                self.board.record_task(&TaskHistoryRow {
+                    id: task_id.clone(),
+                    caller: req.caller.clone(),
+                    target: req.target.clone(),
+                    resolved_peer: peer_name.clone(),
+                    depth: effective_depth,
+                    status: status.into(),
+                    prompt_preview: preview.chars().take(160).collect(),
+                    error_message: error_message.map(str::to_owned),
+                    created_at: chrono::Utc::now(),
+                })
+            };
 
             match resp {
                 Ok(adapter_resp) if adapter_resp.status == AdapterErrorCode::Ok => {
-                    self.board
-                        .set_peer_health(&peer_name, PeerHealth::Ready, None, None)?;
-                    self.board.record_task(
-                        &task_id,
-                        &req.caller,
-                        &req.target,
-                        &peer_name,
-                        req.depth,
-                        "ok",
-                        &req.prompt,
-                        None,
-                    )?;
+                    lease.finish(PeerHealth::Ready, None, None)?;
+                    record("ok", None)?;
                     attempts.push(PeerAttempt {
                         peer: peer_name.clone(),
                         skipped_cooldown: false,
@@ -233,9 +438,9 @@ impl MeshRouter {
                     return Ok(RouteResult {
                         task_id,
                         target: req.target,
-                        resolved_peer: peer_name,
+                        resolved_peer: peer_name.clone(),
                         adapter: peer_cfg.adapter.clone(),
-                        output: adapter_resp.output,
+                        output: redact_secrets(&adapter_resp.output, &secrets),
                         attempts,
                     });
                 }
@@ -244,12 +449,11 @@ impl MeshRouter {
                         &adapter_resp.error_message.clone().unwrap_or_else(|| {
                             format!("Adapter returned {:?}", adapter_resp.status)
                         }),
-                        &adapter_req.env,
+                        &secrets,
                     );
                     warn!(
                         peer = %peer_name,
                         status = ?adapter_resp.status,
-                        error = %err_msg,
                         "Peer failed"
                     );
 
@@ -262,56 +466,32 @@ impl MeshRouter {
                             }
                             _ => PeerHealth::RateLimited,
                         };
-                        self.board
-                            .set_peer_health(&peer_name, health, Some(cd), Some(&err_msg))?;
+                        lease.finish(health, Some(cd), Some(&err_msg))?;
                     } else {
-                        self.board.set_peer_health(
-                            &peer_name,
-                            PeerHealth::Ready,
-                            None,
-                            Some(&err_msg),
-                        )?;
+                        lease.finish(PeerHealth::Ready, None, Some(&err_msg))?;
                     }
 
-                    self.board.record_task(
-                        &task_id,
-                        &req.caller,
-                        &req.target,
-                        &peer_name,
-                        req.depth,
-                        "failed",
-                        &req.prompt,
-                        Some(&err_msg),
-                    )?;
+                    record("failed", Some(&err_msg))?;
 
                     attempts.push(PeerAttempt {
-                        peer: peer_name,
+                        peer: peer_name.clone(),
                         skipped_cooldown: false,
                         status: Some(adapter_resp.status),
                         detail: err_msg,
                     });
                 }
+                Err(MeshError::Cancelled) => {
+                    lease.finish(PeerHealth::Ready, None, None)?;
+                    record("cancelled", None)?;
+                    return Err(MeshError::Cancelled);
+                }
                 Err(sub_err) => {
-                    let err_msg = redact_secrets(&sub_err.to_string(), &adapter_req.env);
+                    let err_msg = redact_secrets(&sub_err.to_string(), &secrets);
                     let cd = self.config.cooldown_for_peer(&peer_name);
-                    self.board.set_peer_health(
-                        &peer_name,
-                        PeerHealth::RateLimited,
-                        Some(cd),
-                        Some(&err_msg),
-                    )?;
-                    self.board.record_task(
-                        &task_id,
-                        &req.caller,
-                        &req.target,
-                        &peer_name,
-                        req.depth,
-                        "subprocess_error",
-                        &req.prompt,
-                        Some(&err_msg),
-                    )?;
+                    lease.finish(PeerHealth::RateLimited, Some(cd), Some(&err_msg))?;
+                    record("subprocess_error", Some(&err_msg))?;
                     attempts.push(PeerAttempt {
-                        peer: peer_name,
+                        peer: peer_name.clone(),
                         skipped_cooldown: false,
                         status: Some(AdapterErrorCode::Timeout),
                         detail: err_msg,
@@ -331,61 +511,139 @@ impl MeshRouter {
         })
     }
 
-    async fn invoke_adapter(&self, req: &AdapterRequest) -> Result<AdapterResponse, MeshError> {
-        let mut cmd = Command::new(&self.config.adapter_runner[0]);
-        if self.config.adapter_runner.len() > 1 {
-            cmd.args(&self.config.adapter_runner[1..]);
-        }
-        cmd.current_dir(&self.working_dir)
+    async fn invoke_adapter(
+        &self,
+        req: &AdapterRequest,
+        run: Option<&AgentRun<'_>>,
+        index: usize,
+    ) -> Result<AdapterResponse, MeshError> {
+        let scope = run
+            .zip(self.config.agent_memory_max.as_ref())
+            .map(|(run, memory)| (format!("octomesh-{}-{index}.scope", run.job_id), memory));
+        let scoped = scope.is_some();
+        let runner = &self.config.adapter_runner;
+        let mut cmd = if let Some((unit, memory)) = &scope {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit",
+                unit,
+                "-p",
+            ])
+            .arg(format!("MemoryMax={memory}"))
+            .arg("--")
+            .args(runner);
+            cmd
+        } else {
+            let mut cmd = Command::new(&runner[0]);
+            cmd.args(&runner[1..]);
+            cmd
+        };
+        let runner_dir = self.config.adapter_runner_dir.as_deref().map_or_else(
+            || self.working_dir.clone(),
+            |dir| self.working_dir.join(dir),
+        );
+        cmd.current_dir(runner_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
-        for (k, v) in &req.env {
-            cmd.env(k, v);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| MeshError::Subprocess(format!("Failed to spawn adapter runner: {e}")))?;
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let payload = serde_json::to_vec(req)
             .map_err(|e| MeshError::Subprocess(format!("Failed to serialize request: {e}")))?;
+        let mut child = cmd
+            .envs(&req.env)
+            .spawn()
+            .map_err(|e| MeshError::Subprocess(format!("Failed to spawn adapter runner: {e}")))?;
+        #[cfg(unix)]
+        let group = ProcessGroup(child.id().expect("newly spawned child has a PID") as i32);
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload).await.map_err(|e| {
-                MeshError::Subprocess(format!("Failed writing to adapter stdin: {e}"))
-            })?;
-            stdin
-                .shutdown()
-                .await
-                .map_err(|e| MeshError::Subprocess(format!("Failed closing adapter stdin: {e}")))?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let mut output = Vec::new();
+        let mut discard_stderr = tokio::io::sink();
+        let exchange = async {
+            let send = async move {
+                let result = stdin.write_all(&payload).await;
+                drop(stdin);
+                // A failed launch can close stdin before consuming the payload.
+                // Keep its exit status for diagnostics.
+                match result {
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    result => result,
+                }
+            };
+            tokio::try_join!(
+                send,
+                stdout.read_to_end(&mut output),
+                tokio::io::copy(&mut stderr, &mut discard_stderr),
+            )?;
+            // Keep the leader unreaped while a descendant can still hold a
+            // pipe open, so a timeout can signal the original process group.
+            child.wait().await
+        };
+        let wait_for_cancel = async {
+            match run {
+                Some(run) => run.wait_for_cancel().await,
+                None => std::future::pending().await,
+            }
+        };
+        let grace_timeout = Duration::from_secs(req.timeout_secs.saturating_add(5));
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_cancel => Err(MeshError::Cancelled),
+            result = timeout(grace_timeout, exchange) => match result {
+                Ok(result) => result.map_err(|e| MeshError::Subprocess(format!("Adapter I/O failed: {e}"))),
+                Err(_) => Err(MeshError::Subprocess(format!("Adapter timed out after {}s", req.timeout_secs))),
+            },
+        };
+
+        // A vendor can leave shell children behind even after producing a response.
+        #[cfg(unix)]
+        drop(group);
+        let _ = child.kill().await;
+        if let Some((unit, _)) = scope {
+            let mut stop = Command::new("systemctl");
+            stop.args(["--user", "stop", &unit])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let _ = timeout(Duration::from_secs(8), stop.status()).await;
         }
 
-        let grace_timeout = Duration::from_secs(req.timeout_secs.saturating_add(5));
-        let output = timeout(grace_timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                MeshError::Subprocess(format!(
-                    "Adapter subprocess timed out after {}s",
-                    req.timeout_secs
-                ))
-            })?
-            .map_err(|e| MeshError::Subprocess(format!("Adapter wait failed: {e}")))?;
-
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let stderr_str = String::from_utf8_lossy(&output.stderr);
-
-        serde_json::from_str::<AdapterResponse>(stdout_str.trim()).map_err(|e| {
+        let status = result?;
+        let output = String::from_utf8_lossy(&output);
+        serde_json::from_str::<AdapterResponse>(output.trim()).map_err(|e| {
             MeshError::Subprocess(format!(
-                "Invalid JSON from adapter (exit={:?}, parse_err={}): stdout='{}' stderr='{}'",
-                output.status.code(),
-                e,
-                redact_secrets(stdout_str.trim(), &req.env),
-                redact_secrets(stderr_str.trim(), &req.env)
+                "Invalid JSON from adapter (exit={:?}, parse error at line {}, column {}{})",
+                status.code(),
+                e.line(),
+                e.column(),
+                if scoped {
+                    "; check the user systemd scope"
+                } else {
+                    ""
+                },
             ))
         })
+    }
+}
+
+#[cfg(unix)]
+struct ProcessGroup(i32);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // The negative PID targets the process group created for this invocation.
+        unsafe { libc::kill(-self.0, libc::SIGKILL) };
     }
 }
 

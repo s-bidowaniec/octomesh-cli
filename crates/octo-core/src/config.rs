@@ -1,3 +1,4 @@
+use crate::protocol::RequestMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -28,6 +29,12 @@ pub struct PeerConfig {
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default)]
+    pub agent_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub agent_args: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub cooldown_secs: Option<u64>,
     #[serde(default)]
     pub env: HashMap<String, String>,
@@ -35,6 +42,10 @@ pub struct PeerConfig {
 
 fn default_timeout_secs() -> u64 {
     120
+}
+
+fn default_agent_timeout_secs() -> u64 {
+    5400
 }
 
 fn default_max_depth() -> u32 {
@@ -66,6 +77,14 @@ pub struct MeshConfig {
     #[serde(default = "default_adapter_runner")]
     pub adapter_runner: Vec<String>,
     #[serde(default)]
+    pub adapter_runner_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub deny_paths: Vec<PathBuf>,
+    #[serde(default = "default_agent_timeout_secs")]
+    pub agent_timeout_secs: u64,
+    #[serde(default)]
+    pub agent_memory_max: Option<String>,
+    #[serde(default)]
     pub roles: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub peers: HashMap<String, PeerConfig>,
@@ -84,6 +103,11 @@ impl MeshConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_depth == u32::MAX {
+            return Err(ConfigError::Validation(
+                "max_depth must leave room to represent a rejected hop".into(),
+            ));
+        }
         if self.adapter_runner.is_empty() {
             return Err(ConfigError::Validation(
                 "adapter_runner must contain at least one executable token".to_string(),
@@ -93,6 +117,24 @@ impl MeshConfig {
             return Err(ConfigError::Validation(
                 "at least one peer must be defined under [peers]".to_string(),
             ));
+        }
+        if self.deny_paths.iter().any(|path| !path.is_absolute()) {
+            return Err(ConfigError::Validation(
+                "deny_paths must contain absolute paths".to_string(),
+            ));
+        }
+        for (name, peer) in &self.peers {
+            for secs in [
+                peer.timeout_secs,
+                self.timeout_for(peer, RequestMode::Agent),
+            ] {
+                if !(1..=u32::MAX as u64).contains(&secs) {
+                    return Err(ConfigError::Validation(format!(
+                        "peer '{name}' timeout must be between 1 and {} seconds",
+                        u32::MAX
+                    )));
+                }
+            }
         }
         if self.peers.contains_key("*") || self.roles.contains_key("*") {
             return Err(ConfigError::Validation(
@@ -135,6 +177,13 @@ impl MeshConfig {
             .and_then(|p| p.cooldown_secs)
             .unwrap_or(self.default_cooldown_secs)
     }
+
+    pub fn timeout_for(&self, peer: &PeerConfig, mode: RequestMode) -> u64 {
+        match mode {
+            RequestMode::Quick => peer.timeout_secs,
+            RequestMode::Agent => peer.agent_timeout_secs.unwrap_or(self.agent_timeout_secs),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +199,9 @@ mod tests {
                 command: None,
                 args: vec![],
                 timeout_secs: 5,
+                agent_timeout_secs: None,
+                model: None,
+                agent_args: vec![],
                 cooldown_secs: None,
                 env: HashMap::new(),
             },
@@ -160,6 +212,10 @@ mod tests {
             max_depth: 2,
             default_cooldown_secs: 60,
             adapter_runner: vec!["true".to_string()],
+            adapter_runner_dir: None,
+            deny_paths: vec![],
+            agent_timeout_secs: 5400,
+            agent_memory_max: None,
             roles,
             peers,
         }

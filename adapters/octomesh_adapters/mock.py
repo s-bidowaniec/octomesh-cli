@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
-from .context import build_augmented_prompt
 
 
 class MockAdapter(BaseAdapter):
@@ -43,18 +42,9 @@ class MockAdapter(BaseAdapter):
                 adapter=self.name,
             )
 
-        augmented = build_augmented_prompt(
-            request.prompt,
-            caller=request.caller,
-            depth=request.depth,
-            readonly=request.readonly,
-            include_diff=request.include_diff,
-            working_dir=request.working_dir,
-        )
-
         return AdapterResponse(
             status=ErrorCode.OK,
-            output=f"[{request.peer} via mock] Processed prompt:\n{augmented}",
+            output=f"[{request.peer} via mock] Processed prompt:\n{request.augmented_prompt()}",
             peer=request.peer,
             adapter=self.name,
         )

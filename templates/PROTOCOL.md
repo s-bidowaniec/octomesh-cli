@@ -8,6 +8,7 @@ You are connected to **Octomesh** (`octo`), a local Peer-to-Peer (P2P) & automat
 3. `mesh_handoff` — Record a structured checkpoint to `.octomesh/state.db` before ending your turn or hitting context limits.
 4. `mesh_send` — Send an async structured message to a peer, role, or `*` (broadcast) — blackboard mailbox; preferred over email between terminals.
 5. `mesh_inbox` — Read messages addressed to you (pass `mark_read: true` when done).
+6. `mesh_job_status`, `mesh_job_result`, and `mesh_job_cancel` — Poll, collect, or cancel a detached agent job by `job_id`.
 
 ## Mandatory Rules for Agents
 
@@ -31,3 +32,7 @@ You are connected to **Octomesh** (`octo`), a local Peer-to-Peer (P2P) & automat
 
 6. **Window Peers (D-Bus):**
    - Answer submitted prompts in your current conversation. If the prompt names a reply file, write your final answer there and finish with a line consisting solely of `<<OCTO_DONE>>`.
+
+7. **Native Agent Jobs:**
+   - Use `mode: "agent"` and an explicit `working_dir` for work that needs the native harness. Respect any denied paths in the delegation prompt.
+   - Use `mesh_job_result` with the returned `job_id` to collect the result. In a shell, use `"$OCTOMESH_BIN" ask` and `"$OCTOMESH_BIN" job result` when MCP is unavailable. The mesh propagates identity and depth to callbacks launched with its inherited environment.

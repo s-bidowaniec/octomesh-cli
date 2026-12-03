@@ -141,6 +141,25 @@ Add `octo mcp-serve` to your agent's MCP configuration (see `examples/mcp.json`)
 
 ---
 
+## Native agent jobs
+
+`mesh_ask` defaults to quick mode. Set `mode: "agent"` and supply an existing
+`working_dir` for a detached job in Claude Code, Codex, Mistral Vibe, or agy.
+The same peer and role routing rules apply. Poll with `mesh_job_status`,
+fetch the final response with `mesh_job_result`, or request cancellation with
+`mesh_job_cancel`. Setting `readonly: true` always selects quick mode.
+
+```bash
+octo ask coder "Run the suite and commit the fix" --mode agent --working-dir /path/to/worktree
+octo job status <job-id>
+octo job result <job-id>
+octo job cancel <job-id>
+```
+
+Jobs survive MCP disconnects and CLI exit. The job state and attempt log live
+under `.octomesh/`. See the working directory rules, timeout settings, and
+the proposed live-config additions in the [native agent job guide](docs/native-agents.md).
+
 ## Shared project files
 
 Run `octo workspace init` in the project. Agents can find its shared files
@@ -156,6 +175,8 @@ For encrypted two-way exchange between machines, use
 max_depth = 2
 default_cooldown_secs = 300
 adapter_runner = ["uv", "run", "--project", "adapters", "python", "-m", "octomesh_adapters.runner"]
+agent_timeout_secs = 5400
+deny_paths = []
 
 [roles]
 coder = ["claude_primary", "vibe_backup", "codex_fallback"]

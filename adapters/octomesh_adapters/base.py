@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from .context import build_augmented_prompt
+
 
 class ErrorCode(StrEnum):
     OK = "OK"
@@ -29,6 +31,30 @@ class AdapterRequest:
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     working_dir: str = "."
+    mode: str = "quick"
+    model: str | None = None
+    deny_paths: list[str] = field(default_factory=list)
+
+    @property
+    def is_agent(self) -> bool:
+        return self.mode == "agent" and not self.readonly
+
+    @property
+    def native_args(self) -> list[str]:
+        # Vendor arguments can override the native permission controls.
+        return [] if self.readonly else self.args
+
+    def augmented_prompt(self) -> str:
+        return build_augmented_prompt(
+            self.prompt,
+            caller=self.caller,
+            depth=self.depth,
+            readonly=self.readonly,
+            include_diff=self.include_diff,
+            working_dir=self.working_dir,
+            agent_peer=self.peer if self.is_agent else None,
+            deny_paths=self.deny_paths,
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AdapterRequest:
@@ -45,6 +71,9 @@ class AdapterRequest:
             args=list(data.get("args") or []),
             env=dict(data.get("env") or {}),
             working_dir=str(data.get("working_dir", ".")),
+            mode=str(data.get("mode", "quick")),
+            model=data.get("model"),
+            deny_paths=list(data.get("deny_paths") or []),
         )
 
 

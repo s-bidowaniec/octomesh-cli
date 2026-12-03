@@ -7,7 +7,6 @@ import tempfile
 from pathlib import Path
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
-from .context import build_augmented_prompt
 
 RATE_LIMIT_MARKERS = (
     "rate limit",
@@ -43,35 +42,28 @@ class CodexAdapter(BaseAdapter):
                 adapter=self.name,
             )
 
-        full_prompt = build_augmented_prompt(
-            request.prompt,
-            caller=request.caller,
-            depth=request.depth,
-            readonly=request.readonly,
-            include_diff=request.include_diff,
-            working_dir=request.working_dir,
-        )
-
         with tempfile.NamedTemporaryFile(prefix="octo_codex_", suffix=".txt", delete=False) as tmp:
             out_path = Path(tmp.name)
 
-        cmd = [
-            binary,
-            "exec",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "-o",
-            str(out_path),
-        ]
+        cmd = [binary]
+        if request.is_agent:
+            cmd.extend(["-a", "never"])
+        cmd.extend(["exec", "--skip-git-repo-check", "-o", str(out_path)])
+        if not request.is_agent:
+            cmd.append("--ephemeral")
         if request.working_dir:
             cmd.extend(["-C", request.working_dir])
 
-        has_sandbox = any(a in ("-s", "--sandbox") for a in request.args)
-        if not has_sandbox:
-            cmd.extend(["-s", "read-only" if request.readonly else "workspace-write"])
-
-        cmd.extend(request.args)
-        cmd.append(full_prompt)
+        args = request.native_args
+        if request.is_agent:
+            cmd.extend(["-s", "danger-full-access", "-m", request.model or "gpt-6.2-sol"])
+        else:
+            if not any(a in ("-s", "--sandbox") or a.startswith("--sandbox=") for a in args):
+                cmd.extend(["-s", "read-only" if request.readonly else "workspace-write"])
+            if request.model:
+                cmd.extend(["-m", request.model])
+        cmd.extend(args)
+        cmd.extend(["--", request.augmented_prompt()])
 
         env = {**os.environ, **request.env}
         try:
@@ -79,6 +71,7 @@ class CodexAdapter(BaseAdapter):
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=request.timeout_secs,
