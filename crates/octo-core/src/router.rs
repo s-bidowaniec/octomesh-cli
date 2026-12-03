@@ -1,5 +1,5 @@
 use crate::config::MeshConfig;
-use crate::db::{Blackboard, DbError, PeerHealth, TaskHistoryRow};
+use crate::db::{Admission, Blackboard, DbError, PeerHealth, PeerLease, TaskHistoryRow};
 use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,6 +42,12 @@ pub enum MeshError {
 
     #[error("Agent job cancelled")]
     Cancelled,
+
+    #[error("Agent queue timeout waiting for peer '{peer}' after {seconds}s")]
+    QueueTimeout { peer: String, seconds: u64 },
+
+    #[error("Adapter timed out after {0}s")]
+    AdapterTimeout(u64),
 }
 
 /// Mask known environment credentials in adapter output and task history.
@@ -116,6 +122,7 @@ pub struct MeshRouter {
 pub struct AgentRun<'a> {
     pub job_id: &'a str,
     pub directory: &'a Path,
+    pub set_running: &'a mut (dyn FnMut(bool) -> Result<(), MeshError> + Send + Sync),
 }
 
 impl AgentRun<'_> {
@@ -280,10 +287,51 @@ impl MeshRouter {
         self.route_inner(req, Some(run)).await
     }
 
+    async fn admit<'a>(
+        &'a self,
+        peer: &'a str,
+        lease_secs: u64,
+        run: Option<&mut AgentRun<'_>>,
+    ) -> Result<Admission<'a>, MeshError> {
+        let capacity = self.config.max_concurrent_for_peer(peer);
+        let Some(run) = run.filter(|_| !self.config.failover_when_busy) else {
+            return Ok(self.board.claim_peer(peer, capacity, lease_secs, None)?);
+        };
+        let seconds = self.config.queue_timeout_secs;
+        let wait = self.board.peer_wait(peer, run.job_id, seconds);
+        let mut waiting = false;
+        loop {
+            if run.cancelled() {
+                return Err(MeshError::Cancelled);
+            }
+            match self
+                .board
+                .claim_peer(peer, capacity, lease_secs, Some(&wait))?
+            {
+                Admission::Busy => {
+                    if !waiting {
+                        (run.set_running)(false)?;
+                        run.log(peer, "queued");
+                        waiting = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Admission::TimedOut => {
+                    run.log(peer, "queue_timeout");
+                    return Err(MeshError::QueueTimeout {
+                        peer: peer.into(),
+                        seconds,
+                    });
+                }
+                admission => return Ok(admission),
+            }
+        }
+    }
+
     async fn route_inner(
         &self,
         req: RouteRequest,
-        run: Option<AgentRun<'_>>,
+        mut run: Option<AgentRun<'_>>,
     ) -> Result<RouteResult, MeshError> {
         let working_dir = self.validate_request(&req)?;
         let mode = req.effective_mode();
@@ -334,7 +382,10 @@ impl MeshRouter {
                 continue;
             }
             let timeout_secs = self.config.timeout_for(peer_cfg, mode);
-            let Some(lease) = self.board.claim_peer(&peer_name, timeout_secs + 30)? else {
+            let lease_secs = timeout_secs + 30;
+            let Admission::Granted(lease) =
+                self.admit(&peer_name, lease_secs, run.as_mut()).await?
+            else {
                 info!(peer = %peer_name, "Peer is busy or on cooldown; skipping");
                 if let Some(run) = &run {
                     run.log(&peer_name, "skipped_busy_or_cooldown");
@@ -391,10 +442,12 @@ impl MeshRouter {
                 working_dir: working_dir.to_string_lossy().to_string(),
             };
 
-            if let Some(run) = &run {
-                run.log(&peer_name, "started");
+            if let Some(run) = &mut run {
+                if run.cancelled() {
+                    return Err(MeshError::Cancelled);
+                }
+                (run.set_running)(true)?;
             }
-            let resp = self.invoke_adapter(&adapter_req, run.as_ref(), index).await;
             let mut secrets: HashMap<_, _> = std::env::vars_os()
                 .filter_map(|(key, value)| {
                     Some((key.into_string().ok()?, value.into_string().ok()?))
@@ -402,15 +455,6 @@ impl MeshRouter {
                 .collect();
             secrets.extend(adapter_req.env.clone());
             let preview = redact_secrets(&req.prompt, &secrets);
-            if let Some(run) = &run {
-                let event = match &resp {
-                    Ok(response) => format!("{:?}", response.status),
-                    Err(MeshError::Cancelled) => "cancelled".into(),
-                    Err(_) => "subprocess_error".into(),
-                };
-                run.log(&peer_name, &event);
-            }
-
             let record = |status: &str, error_message: Option<&str>| {
                 self.board.record_task(&TaskHistoryRow {
                     id: task_id.clone(),
@@ -425,78 +469,121 @@ impl MeshRouter {
                 })
             };
 
-            match resp {
-                Ok(adapter_resp) if adapter_resp.status == AdapterErrorCode::Ok => {
-                    lease.finish(PeerHealth::Ready, None, None)?;
-                    record("ok", None)?;
-                    attempts.push(PeerAttempt {
+            const MAX_RETRIES: usize = 2;
+            for retry in 0..=MAX_RETRIES {
+                if let Some(run) = &run {
+                    run.log(&peer_name, "started");
+                }
+                let resp = self
+                    .invoke_adapter(
+                        &adapter_req,
+                        run.as_ref(),
+                        index * (MAX_RETRIES + 1) + retry,
+                    )
+                    .await;
+                let resp = match resp {
+                    Err(err @ MeshError::AdapterTimeout(_)) => Ok(AdapterResponse {
+                        status: AdapterErrorCode::Timeout,
+                        output: String::new(),
+                        error_message: Some(err.to_string()),
                         peer: peer_name.clone(),
-                        skipped_cooldown: false,
-                        status: Some(AdapterErrorCode::Ok),
-                        detail: "Succeeded".to_string(),
-                    });
-                    return Ok(RouteResult {
-                        task_id,
-                        target: req.target,
-                        resolved_peer: peer_name.clone(),
                         adapter: peer_cfg.adapter.clone(),
-                        output: redact_secrets(&adapter_resp.output, &secrets),
-                        attempts,
-                    });
+                        duration_ms: 0,
+                    }),
+                    result => result,
+                };
+                if let Some(run) = &run {
+                    let event = match &resp {
+                        Ok(response) => format!("{:?}", response.status),
+                        Err(MeshError::Cancelled) => "cancelled".into(),
+                        Err(_) => "subprocess_error".into(),
+                    };
+                    run.log(&peer_name, &event);
                 }
-                Ok(adapter_resp) => {
-                    let err_msg = redact_secrets(
-                        &adapter_resp.error_message.clone().unwrap_or_else(|| {
-                            format!("Adapter returned {:?}", adapter_resp.status)
-                        }),
-                        &secrets,
-                    );
-                    warn!(
-                        peer = %peer_name,
-                        status = ?adapter_resp.status,
-                        "Peer failed"
-                    );
-
-                    if adapter_resp.status.triggers_cooldown() {
-                        let cd = self.config.cooldown_for_peer(&peer_name);
-                        let health = match adapter_resp.status {
-                            AdapterErrorCode::RateLimited => PeerHealth::RateLimited,
-                            AdapterErrorCode::CliNotFound | AdapterErrorCode::AuthError => {
-                                PeerHealth::Dead
-                            }
-                            _ => PeerHealth::RateLimited,
-                        };
-                        lease.finish(health, Some(cd), Some(&err_msg))?;
-                    } else {
-                        lease.finish(PeerHealth::Ready, None, Some(&err_msg))?;
+                match resp {
+                    Ok(adapter_resp) if adapter_resp.status == AdapterErrorCode::Ok => {
+                        lease.finish(PeerHealth::Ready, None, None)?;
+                        record("ok", None)?;
+                        attempts.push(PeerAttempt {
+                            peer: peer_name.clone(),
+                            skipped_cooldown: false,
+                            status: Some(AdapterErrorCode::Ok),
+                            detail: "Succeeded".to_string(),
+                        });
+                        return Ok(RouteResult {
+                            task_id,
+                            target: req.target,
+                            resolved_peer: peer_name.clone(),
+                            adapter: peer_cfg.adapter.clone(),
+                            output: redact_secrets(&adapter_resp.output, &secrets),
+                            attempts,
+                        });
                     }
+                    Ok(adapter_resp) => {
+                        let err_msg = redact_secrets(
+                            &adapter_resp.error_message.clone().unwrap_or_else(|| {
+                                format!("Adapter returned {:?}", adapter_resp.status)
+                            }),
+                            &secrets,
+                        );
+                        warn!(
+                            peer = %peer_name,
+                            status = ?adapter_resp.status,
+                            "Peer failed"
+                        );
 
-                    record("failed", Some(&err_msg))?;
-
-                    attempts.push(PeerAttempt {
-                        peer: peer_name.clone(),
-                        skipped_cooldown: false,
-                        status: Some(adapter_resp.status),
-                        detail: err_msg,
-                    });
+                        // A D-Bus prompt can already be in the terminal's input buffer.
+                        let retryable = adapter_resp.status.is_transient()
+                            && peer_cfg.adapter != "dbus"
+                            && retry < MAX_RETRIES;
+                        if !retryable {
+                            let health = match adapter_resp.status {
+                                AdapterErrorCode::RateLimited | AdapterErrorCode::Timeout => {
+                                    PeerHealth::RateLimited
+                                }
+                                AdapterErrorCode::CliNotFound | AdapterErrorCode::AuthError => {
+                                    PeerHealth::Dead
+                                }
+                                _ => PeerHealth::Ready,
+                            };
+                            let cooldown_secs = adapter_resp
+                                .status
+                                .triggers_cooldown()
+                                .then(|| self.config.cooldown_for_peer(&peer_name));
+                            lease.finish(health, cooldown_secs, Some(&err_msg))?;
+                        }
+                        record("failed", Some(&err_msg))?;
+                        attempts.push(PeerAttempt {
+                            peer: peer_name.clone(),
+                            skipped_cooldown: false,
+                            status: Some(adapter_resp.status),
+                            detail: err_msg,
+                        });
+                        if retryable
+                            && Self::retry_peer(&lease, lease_secs, retry, run.as_ref(), &peer_name)
+                                .await?
+                        {
+                            continue;
+                        }
+                    }
+                    Err(MeshError::Cancelled) => {
+                        lease.finish(PeerHealth::Ready, None, None)?;
+                        record("cancelled", None)?;
+                        return Err(MeshError::Cancelled);
+                    }
+                    Err(sub_err) => {
+                        let err_msg = redact_secrets(&sub_err.to_string(), &secrets);
+                        lease.finish(PeerHealth::Ready, None, Some(&err_msg))?;
+                        record("subprocess_error", Some(&err_msg))?;
+                        attempts.push(PeerAttempt {
+                            peer: peer_name.clone(),
+                            skipped_cooldown: false,
+                            status: Some(AdapterErrorCode::ExecError),
+                            detail: err_msg,
+                        });
+                    }
                 }
-                Err(MeshError::Cancelled) => {
-                    lease.finish(PeerHealth::Ready, None, None)?;
-                    record("cancelled", None)?;
-                    return Err(MeshError::Cancelled);
-                }
-                Err(sub_err) => {
-                    let err_msg = redact_secrets(&sub_err.to_string(), &secrets);
-                    let cd = self.config.cooldown_for_peer(&peer_name);
-                    lease.finish(PeerHealth::RateLimited, Some(cd), Some(&err_msg))?;
-                    record("subprocess_error", Some(&err_msg))?;
-                    attempts.push(PeerAttempt {
-                        peer: peer_name.clone(),
-                        skipped_cooldown: false,
-                        status: Some(AdapterErrorCode::Timeout),
-                        detail: err_msg,
-                    });
-                }
+                break;
             }
 
             // A window can receive the prompt before the call or reply times out.
@@ -509,6 +596,30 @@ impl MeshRouter {
             target: req.target,
             attempts,
         })
+    }
+
+    async fn retry_peer(
+        lease: &PeerLease<'_>,
+        lease_secs: u64,
+        retry: usize,
+        run: Option<&AgentRun<'_>>,
+        peer: &str,
+    ) -> Result<bool, MeshError> {
+        let delay = tokio::time::sleep(Duration::from_millis(250 << retry));
+        if let Some(run) = run {
+            run.log(peer, "retry_backoff");
+            tokio::select! {
+                biased;
+                _ = run.wait_for_cancel() => {
+                    run.log(peer, "cancelled");
+                    return Err(MeshError::Cancelled);
+                }
+                _ = delay => {}
+            }
+        } else {
+            delay.await;
+        }
+        Ok(lease.renew(lease_secs)?)
     }
 
     async fn invoke_adapter(
@@ -600,7 +711,7 @@ impl MeshRouter {
             _ = wait_for_cancel => Err(MeshError::Cancelled),
             result = timeout(grace_timeout, exchange) => match result {
                 Ok(result) => result.map_err(|e| MeshError::Subprocess(format!("Adapter I/O failed: {e}"))),
-                Err(_) => Err(MeshError::Subprocess(format!("Adapter timed out after {}s", req.timeout_secs))),
+                Err(_) => Err(MeshError::AdapterTimeout(req.timeout_secs)),
             },
         };
 

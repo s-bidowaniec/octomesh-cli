@@ -15,6 +15,7 @@ pub enum AdapterErrorCode {
     Ok,
     RateLimited,
     Timeout,
+    Transient,
     AuthError,
     CliNotFound,
     ExecError,
@@ -26,6 +27,7 @@ impl AdapterErrorCode {
             self,
             AdapterErrorCode::RateLimited
                 | AdapterErrorCode::Timeout
+                | AdapterErrorCode::Transient
                 | AdapterErrorCode::AuthError
                 | AdapterErrorCode::CliNotFound
                 | AdapterErrorCode::ExecError
@@ -40,6 +42,10 @@ impl AdapterErrorCode {
                 | AdapterErrorCode::AuthError
                 | AdapterErrorCode::CliNotFound
         )
+    }
+
+    pub fn is_transient(self) -> bool {
+        matches!(self, Self::Transient)
     }
 }
 

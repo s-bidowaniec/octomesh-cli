@@ -449,11 +449,14 @@ fn cmd_status(config_path: &Path, db_path: &Path) -> Result<()> {
             None => "-".to_string(),
         };
         println!(
-            "  {:<16} adapter={:<10} health={:<12} cooldown={}",
+            "  {:<16} adapter={:<10} health={:<12} cooldown={} slots={}/{} queued={}",
             state.peer_name,
             adapter,
             state.health.as_str(),
-            cd_display
+            cd_display,
+            state.slots_in_use,
+            config.max_concurrent_for_peer(&state.peer_name),
+            state.queue_length,
         );
     }
 
@@ -471,6 +474,8 @@ fn cmd_status(config_path: &Path, db_path: &Path) -> Result<()> {
 fn mesh_router(config_path: &Path, db_path: &Path, cwd: &Path) -> Result<MeshRouter> {
     let mut config = MeshConfig::load_from_path(config_path)?;
     let board = Blackboard::open(db_path)?;
+    let db_path = db_path.canonicalize()?;
+    let board = board.with_worker_locks(Jobs::root_for(&db_path));
     let (min_depth, ancestors) = env_router_context();
     let runner_dir = if min_depth > 0 {
         std::env::var_os("OCTOMESH_RUNNER_DIR").map(PathBuf::from)
@@ -487,10 +492,7 @@ fn mesh_router(config_path: &Path, db_path: &Path, cwd: &Path) -> Result<MeshRou
                 "OCTOMESH_CONFIG".into(),
                 config_path.canonicalize()?.to_string_lossy().into_owned(),
             ),
-            (
-                "OCTOMESH_DB".into(),
-                db_path.canonicalize()?.to_string_lossy().into_owned(),
-            ),
+            ("OCTOMESH_DB".into(), db_path.to_string_lossy().into_owned()),
             (
                 "OCTOMESH_RUNNER_DIR".into(),
                 runner_dir.to_string_lossy().into_owned(),
@@ -900,7 +902,18 @@ async fn handle_tool_call(
             }
         }
         "mesh_status" => {
-            let peers = router.blackboard().list_peer_states().unwrap_or_default();
+            let peers: Vec<_> = router
+                .blackboard()
+                .list_peer_states()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|state| {
+                    let capacity = router.config().max_concurrent_for_peer(&state.peer_name);
+                    let mut peer = json!(state);
+                    peer["max_concurrent"] = json!(capacity);
+                    peer
+                })
+                .collect();
             let handoffs = router.blackboard().recent_handoffs(5).unwrap_or_default();
             let payload = json!({
                 "max_depth": router.config().max_depth,

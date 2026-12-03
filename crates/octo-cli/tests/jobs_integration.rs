@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -25,6 +26,25 @@ data["secret_test"] = os.environ["TEST_AGENT_TOKEN"]
 if req["prompt"] == "failover" and req["peer"] == "primary":
     status = "RATE_LIMITED"
     error = "quota: " + data["secret_test"]
+if req["prompt"] == "retry":
+    counter = directory / "retry-count"
+    count = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(count + 1))
+    if count < 2:
+        status = "TRANSIENT"
+        error = ("HTTP 504 Gateway Timeout", "HTTP 503 overloaded")[count]
+if req["prompt"] == "auth":
+    status = "AUTH_ERROR"
+    error = "HTTP 401 Unauthorized"
+if req["prompt"].startswith("gate-"):
+    (directory / (req["prompt"] + ".pid")).write_text(f"{os.getppid()} {os.getpid()}")
+    deadline = time.monotonic() + 10
+    while not (directory / (req["prompt"] + ".release")).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("test gate did not open")
+        time.sleep(0.02)
+    if req["prompt"] == "gate-abandoned" and req["peer"] == "primary":
+        status = "EXEC_ERROR"
 if req["prompt"] == "break-event-log":
     job_dir = next((directory.parent / ".octomesh" / "state.db.jobs").iterdir())
     log = job_dir / "events.jsonl"
@@ -105,23 +125,24 @@ agent_timeout_secs = 35
         cmd
     }
 
+    fn agent_command(&self, target: &str, prompt: &str) -> Command {
+        let mut cmd = self.command();
+        cmd.args([
+            "ask",
+            target,
+            prompt,
+            "--mode",
+            "agent",
+            "--depth",
+            "1",
+            "--working-dir",
+        ])
+        .arg(&self.work);
+        cmd
+    }
+
     fn ask(&self, target: &str, prompt: &str) -> String {
-        let output = self
-            .command()
-            .args([
-                "ask",
-                target,
-                prompt,
-                "--mode",
-                "agent",
-                "--depth",
-                "1",
-                "--working-dir",
-            ])
-            .arg(&self.work)
-            .output()
-            .unwrap();
-        decode(output)["job_id"].as_str().unwrap().to_owned()
+        submitted_job(self.agent_command(target, prompt).output().unwrap())
     }
 
     fn job(&self, action: &str, id: &str) -> Value {
@@ -140,6 +161,36 @@ agent_timeout_secs = 35
     fn logs(&self, id: &str) -> PathBuf {
         self.root.path().join(".octomesh/state.db.jobs").join(id)
     }
+
+    fn configure(&self, top_level: &str, primary: &str) {
+        let file = self.root.path().join("octomesh.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        let config = config.replace(
+            "[peers.primary]\n",
+            &format!("[peers.primary]\n{primary}\n"),
+        );
+        fs::write(file, format!("{top_level}\n{config}")).unwrap();
+    }
+
+    fn queued(&self, id: &str) {
+        eventually(|| {
+            let log = fs::read_to_string(self.logs(id).join("events.jsonl")).ok()?;
+            log.contains("\"event\":\"queued\"").then_some(())
+        });
+        assert_eq!(self.job("status", id)["state"], "queued");
+    }
+
+    fn gate_pids(&self, gate: &str) -> (i32, i32) {
+        eventually(|| {
+            let text = fs::read_to_string(self.work.join(format!("{gate}.pid"))).ok()?;
+            let (worker, adapter) = text.split_once(' ')?;
+            Some((worker.parse().ok()?, adapter.parse().ok()?))
+        })
+    }
+
+    fn release(&self, gate: &str) {
+        fs::write(self.work.join(format!("{gate}.release")), "").unwrap();
+    }
 }
 
 fn decode(output: Output) -> Value {
@@ -151,8 +202,12 @@ fn decode(output: Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn submitted_job(output: Output) -> String {
+    decode(output)["job_id"].as_str().unwrap().to_owned()
+}
+
 fn eventually<T>(mut inspect: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         if let Some(result) = inspect() {
             return result;
@@ -353,6 +408,7 @@ fn assert_process_stopped(pid: u32) {
 #[test]
 fn cancellation_stops_descendants_releases_peer_and_does_not_fail_over() {
     let mesh = TestMesh::new();
+    mesh.configure("failover_when_busy = true", "");
     let id = mesh.ask("coder", "block");
     let pid = descendant_pid(&mesh.work);
     let mut mcp = Mcp::start(&mesh);
@@ -378,6 +434,308 @@ fn cancellation_stops_descendants_releases_peer_and_does_not_fail_over() {
 }
 
 #[test]
+fn agent_jobs_fill_two_slots_and_queue_in_fifo_order() {
+    let mesh = TestMesh::new();
+    mesh.configure("", "max_concurrent = 2");
+    let first = mesh.ask("primary", "gate-first");
+    let second = mesh.ask("primary", "gate-second");
+    mesh.gate_pids("gate-first");
+    mesh.gate_pids("gate-second");
+    assert_eq!(mesh.job("status", &first)["state"], "running");
+    assert_eq!(mesh.job("status", &second)["state"], "running");
+
+    let third = mesh.ask("coder", "gate-third");
+    mesh.queued(&third);
+    let fourth = mesh.ask("coder", "gate-fourth");
+    mesh.queued(&fourth);
+
+    let status = mesh.command().arg("status").output().unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("slots=2/2 queued=2"));
+    let mut mcp = Mcp::start(&mesh);
+    let status = mcp_json(&mcp.call("mesh_status", json!({})));
+    let primary = &status["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|peer| peer["peer_name"] == "primary")
+        .unwrap();
+    assert_eq!(primary["slots_in_use"], 2);
+    assert_eq!(primary["max_concurrent"], 2);
+    assert_eq!(primary["queue_length"], 2);
+
+    let quick = mesh
+        .command()
+        .args(["ask", "coder", "quick"])
+        .output()
+        .unwrap();
+    assert!(quick.status.success());
+    assert!(String::from_utf8_lossy(&quick.stdout).starts_with("[octo] resolved_peer=backup "));
+    mesh.release("gate-first");
+    mesh.gate_pids("gate-third");
+    assert_eq!(mesh.job("status", &third)["state"], "running");
+    assert_eq!(mesh.job("status", &fourth)["state"], "queued");
+    mesh.release("gate-third");
+    mesh.gate_pids("gate-fourth");
+    mesh.release("gate-fourth");
+    mesh.release("gate-second");
+    for id in [first, second, third, fourth] {
+        assert_eq!(
+            mesh.result(&id, "succeeded")["outcome"]["result"]["resolved_peer"],
+            "primary"
+        );
+    }
+}
+
+#[test]
+fn simultaneous_worker_processes_do_not_overbook_peer_slots() {
+    let mesh = TestMesh::new();
+    mesh.configure("", "max_concurrent = 2");
+    assert!(mesh
+        .command()
+        .arg("status")
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let gates: Vec<_> = (0..8).map(|i| format!("gate-race-{i}")).collect();
+    let submitters: Vec<_> = gates
+        .iter()
+        .map(|gate| {
+            mesh.agent_command("primary", gate)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let ids: Vec<_> = submitters
+        .into_iter()
+        .map(|child| submitted_job(child.wait_with_output().unwrap()))
+        .collect();
+
+    // Keep adapters blocked until all workers have attempted to take a slot.
+    let mut mcp = Mcp::start(&mesh);
+    let peer = eventually(|| {
+        let status = mcp_json(&mcp.call("mesh_status", json!({})));
+        let primary = &status["peers"][1];
+        let active = primary["slots_in_use"].as_u64()?;
+        let queued = primary["queue_length"].as_u64()?;
+        (active + queued == ids.len() as u64).then(|| primary.clone())
+    });
+    assert_eq!(peer["slots_in_use"], 2);
+    assert_eq!(peer["queue_length"], 6);
+    for gate in &gates {
+        mesh.release(gate);
+    }
+    for id in &ids {
+        mesh.result(id, "succeeded");
+    }
+}
+
+#[test]
+fn queued_job_times_out_without_invoking_any_peer() {
+    let mesh = TestMesh::new();
+    mesh.configure("queue_timeout_secs = 1", "");
+    let active = mesh.ask("primary", "gate-active");
+    mesh.gate_pids("gate-active");
+    let waiting = mesh.ask("coder", "gate-waiting");
+    mesh.queued(&waiting);
+    let result = mesh.result(&waiting, "failed");
+    assert!(result["outcome"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("queue timeout"));
+    assert!(!mesh.work.join("gate-waiting.pid").exists());
+    mesh.release("gate-active");
+    mesh.result(&active, "succeeded");
+}
+
+#[test]
+fn cancelling_queued_job_withdraws_it_and_admits_next_job() {
+    let mesh = TestMesh::new();
+    let active = mesh.ask("primary", "gate-active");
+    mesh.gate_pids("gate-active");
+    let cancelled = mesh.ask("primary", "gate-cancelled");
+    mesh.queued(&cancelled);
+    let next = mesh.ask("primary", "gate-next");
+    mesh.queued(&next);
+
+    mesh.job("cancel", &cancelled);
+    mesh.result(&cancelled, "cancelled");
+    assert!(!mesh.work.join("gate-cancelled.pid").exists());
+    let status = mesh.command().arg("status").output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("slots=1/1 queued=1"));
+    mesh.release("gate-active");
+    mesh.gate_pids("gate-next");
+    mesh.release("gate-next");
+    mesh.result(&active, "succeeded");
+    mesh.result(&next, "succeeded");
+}
+
+#[test]
+fn queue_skips_expired_and_killed_heads_in_fifo_order() {
+    let mesh = TestMesh::new();
+    let active = mesh.ask("backup", "gate-active");
+    mesh.gate_pids("gate-active");
+    let abandoned = mesh.ask("coder", "gate-abandoned");
+    let (worker, _) = mesh.gate_pids("gate-abandoned");
+    mesh.release("gate-abandoned");
+    mesh.queued(&abandoned);
+
+    let first = mesh.ask("backup", "gate-first");
+    mesh.queued(&first);
+    let second = mesh.ask("backup", "gate-second");
+    mesh.queued(&second);
+
+    let db = Connection::open(mesh.root.path().join(".octomesh/state.db")).unwrap();
+    db.execute(
+        "INSERT INTO peer_queue (ticket, job_id, peer_name, expires_at)
+         VALUES (0, 'expired-job', 'backup', 0)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::kill(worker, libc::SIGKILL) }, 0);
+    mesh.release("gate-active");
+
+    // The next live job starts without a status request for the dead job.
+    mesh.gate_pids("gate-first");
+    assert_eq!(mesh.job("status", &second)["state"], "queued");
+    let queued: String = db
+        .query_row("SELECT group_concat(job_id) FROM peer_queue", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(queued, second);
+    mesh.result(&abandoned, "interrupted");
+    mesh.release("gate-first");
+    mesh.gate_pids("gate-second");
+    mesh.release("gate-second");
+    for id in [active, first, second] {
+        mesh.result(&id, "succeeded");
+    }
+}
+
+#[test]
+fn migrates_legacy_wal_database_with_a_reader_in_another_process() {
+    let mesh = TestMesh::new();
+    let state_dir = mesh.root.path().join(".octomesh");
+    fs::create_dir(&state_dir).unwrap();
+    let mut db = Connection::open(state_dir.join("state.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA user_version = 1;
+         CREATE TABLE peer_health (
+             peer_name TEXT PRIMARY KEY, health TEXT NOT NULL, cooldown_until TEXT,
+             last_error TEXT, updated_at TEXT NOT NULL
+         );
+         INSERT INTO peer_health VALUES
+             ('primary', 'busy', datetime('now', '+120 seconds'), NULL, datetime('now')),
+             ('backup', 'dead', '2099-01-01T00:00:00+00:00', 'auth failed', datetime('now'));",
+    )
+    .unwrap();
+    let reader = db.transaction().unwrap();
+    let legacy_health = || {
+        reader
+            .query_row(
+                "SELECT health FROM peer_health WHERE peer_name = 'primary'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(legacy_health(), "busy");
+
+    let output = mesh.command().arg("status").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = String::from_utf8(output.stdout).unwrap();
+    let primary = status
+        .lines()
+        .find(|line| line.starts_with("  primary "))
+        .unwrap();
+    assert!(primary.contains("slots=1/1 queued=0"));
+    let backup = status
+        .lines()
+        .find(|line| line.starts_with("  backup "))
+        .unwrap();
+    assert!(backup.contains("health=dead"));
+    assert!(backup.contains("cooldown=until"));
+    assert_eq!(legacy_health(), "busy");
+
+    reader.commit().unwrap();
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let leases: u32 = db
+        .query_row("SELECT count(*) FROM peer_leases", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(leases, 1);
+}
+
+#[test]
+fn killed_worker_slot_recovers_after_lease_expiry() {
+    let mesh = TestMesh::new();
+    let crashed = mesh.ask("primary", "gate-crashed");
+    let (worker, adapter) = mesh.gate_pids("gate-crashed");
+    assert_eq!(unsafe { libc::kill(worker, libc::SIGKILL) }, 0);
+    assert_eq!(unsafe { libc::kill(adapter, libc::SIGKILL) }, 0);
+    mesh.result(&crashed, "interrupted");
+    let waiting = mesh.ask("primary", "gate-recovered");
+    mesh.queued(&waiting);
+
+    // Advance the persisted lease deadline without waiting for the full cleanup grace.
+    let output = Command::new("python3")
+        .args(["-c", "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n    db.execute('UPDATE peer_leases SET expires_at = 0')"])
+        .arg(mesh.root.path().join(".octomesh/state.db"))
+        .output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    mesh.gate_pids("gate-recovered");
+    mesh.release("gate-recovered");
+    mesh.result(&waiting, "succeeded");
+}
+
+#[test]
+fn transient_failures_retry_with_backoff_and_auth_starts_cooldown() {
+    let mesh = TestMesh::new();
+    let start = Instant::now();
+    let retried = mesh.ask("primary", "retry");
+    let result = mesh.result(&retried, "succeeded");
+    assert!(start.elapsed() >= Duration::from_millis(750));
+    let attempts = result["outcome"]["result"]["attempts"].as_array().unwrap();
+    assert_eq!(
+        attempts
+            .iter()
+            .map(|a| a["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["TRANSIENT", "TRANSIENT", "OK"]
+    );
+    let mut mcp = Mcp::start(&mesh);
+    let status = mcp_json(&mcp.call("mesh_status", json!({})));
+    assert_eq!(status["peers"][1]["peer_name"], "primary");
+    assert!(status["peers"][1]["cooldown_until"].is_null());
+
+    let auth = mesh.ask("coder", "auth");
+    let result = mesh.result(&auth, "failed");
+    assert!(result["outcome"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("AuthError"));
+    let status = mcp_json(&mcp.call("mesh_status", json!({})));
+    assert_eq!(status["peers"][1]["health"], "dead");
+    assert!(status["peers"][1]["cooldown_until"].is_string());
+}
+
+#[test]
 fn event_log_failure_keeps_successful_result() {
     let mesh = TestMesh::new();
     let id = mesh.ask("primary", "break-event-log");
@@ -400,7 +758,21 @@ fn supervisor_times_out_a_hung_runner_and_then_fails_over() {
     assert_process_stopped(pid);
     let result = &result["outcome"]["result"];
     assert_eq!(result["resolved_peer"], "backup");
-    assert_eq!(result["attempts"][0]["status"], "TIMEOUT");
+    let attempts = result["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status"], "TIMEOUT");
+    assert_eq!(attempts[1]["status"], "OK");
+    let mut mcp = Mcp::start(&mesh);
+    let status = mcp_json(&mcp.call("mesh_status", json!({})));
+    assert_eq!(status["peers"][1]["peer_name"], "primary");
+    assert_eq!(status["peers"][1]["health"], "rate_limited");
+    assert!(status["peers"][1]["cooldown_until"].is_string());
+    let next = mesh.ask("coder", "after-timeout");
+    let result = mesh.result(&next, "succeeded");
+    assert_eq!(
+        result["outcome"]["result"]["attempts"][0]["skipped_cooldown"],
+        true
+    );
 }
 
 #[test]

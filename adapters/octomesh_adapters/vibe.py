@@ -5,23 +5,7 @@ import shutil
 import subprocess
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
-
-RATE_LIMIT_MARKERS = (
-    "rate limit",
-    "rate_limit",
-    "429",
-    "too many requests",
-    "quota",
-    "usage limit",
-    "overloaded",
-)
-AUTH_MARKERS = (
-    "unauthorized",
-    "authentication",
-    "api key",
-    "invalid_api_key",
-    "401",
-)
+from .errors import classify_cli_error
 
 
 class VibeAdapter(BaseAdapter):
@@ -82,25 +66,10 @@ class VibeAdapter(BaseAdapter):
                 adapter=self.name,
             )
 
-        combined_lower = f"{proc.stdout}\n{proc.stderr}".lower()
         if proc.returncode != 0:
-            err_text = (proc.stderr or proc.stdout).strip()
-            if any(m in combined_lower for m in RATE_LIMIT_MARKERS):
-                return AdapterResponse(
-                    status=ErrorCode.RATE_LIMITED,
-                    error_message=err_text,
-                    peer=request.peer,
-                    adapter=self.name,
-                )
-            if any(m in combined_lower for m in AUTH_MARKERS):
-                return AdapterResponse(
-                    status=ErrorCode.AUTH_ERROR,
-                    error_message=err_text,
-                    peer=request.peer,
-                    adapter=self.name,
-                )
+            err_text = proc.stderr.strip() or proc.stdout.strip()
             return AdapterResponse(
-                status=ErrorCode.EXEC_ERROR,
+                status=classify_cli_error(proc.stderr, proc.stdout),
                 error_message=err_text or f"Exited with code {proc.returncode}",
                 peer=request.peer,
                 adapter=self.name,

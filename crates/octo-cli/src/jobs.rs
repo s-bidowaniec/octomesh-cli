@@ -2,6 +2,7 @@
 use crate::mesh_router;
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
+use octo_core::db::WORKER_LOCK_FILE;
 #[cfg(unix)]
 use octo_core::{AgentRun, MeshError};
 use octo_core::{MeshRouter, RouteRequest, RouteResult};
@@ -111,6 +112,12 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 impl Jobs {
     pub(crate) fn new(db: &Path) -> Self {
+        Self {
+            root: Self::root_for(db),
+        }
+    }
+
+    pub(crate) fn root_for(db: &Path) -> PathBuf {
         let parent = db.parent().unwrap_or_else(|| Path::new("."));
         let state_dir = if parent.ends_with(".octomesh") {
             parent.to_owned()
@@ -119,9 +126,7 @@ impl Jobs {
         };
         let mut name = db.file_name().unwrap_or_default().to_os_string();
         name.push(".jobs");
-        Self {
-            root: state_dir.join(name),
-        }
+        state_dir.join(name)
     }
 
     fn directory(&self, id: &str) -> Result<PathBuf> {
@@ -168,7 +173,7 @@ impl Jobs {
             updated_at: chrono::Utc::now(),
         };
         let launch = (|| -> Result<()> {
-            let lease = private_file(&directory.join("worker.lock"))?;
+            let lease = private_file(&directory.join(WORKER_LOCK_FILE))?;
             lease.lock_exclusive()?;
             private_file(&directory.join("events.jsonl"))?;
             write_json(&directory, "status.json", &status)?;
@@ -219,7 +224,7 @@ impl Jobs {
             let lease = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(directory.join("worker.lock"))?;
+                .open(directory.join(WORKER_LOCK_FILE))?;
             match lease.try_lock_exclusive() {
                 Ok(()) => {
                     // The worker may have finished between the read and lock.
@@ -294,7 +299,7 @@ pub(crate) async fn run(directory: &Path) -> Result<()> {
     // The launcher gives the worker ownership of stdin, which holds the lease.
     let lease = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let inherited = lease.metadata()?;
-    let expected = fs::metadata(directory.join("worker.lock"))?;
+    let expected = fs::metadata(directory.join(WORKER_LOCK_FILE))?;
     if (inherited.dev(), inherited.ino()) != (expected.dev(), expected.ino()) {
         bail!("Missing inherited job lease");
     }
@@ -308,8 +313,7 @@ async fn run_queued(directory: &Path) -> Result<()> {
     if status.state != State::Queued {
         bail!("Job is no longer queued");
     }
-    status.set_state(directory, State::Running)?;
-    let outcome = execute(directory, &status.job_id).await;
+    let outcome = execute(directory, &mut status).await;
     let (state, result) = match outcome {
         Ok(result) => (
             State::Succeeded,
@@ -343,7 +347,7 @@ pub(crate) async fn run(_directory: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn execute(directory: &Path, job_id: &str) -> Result<RouteResult> {
+async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult> {
     let path = directory.join("request.json");
     let pending = read_json::<PendingJob>(&path);
     fs::remove_file(path)?;
@@ -354,8 +358,29 @@ async fn execute(directory: &Path, job_id: &str) -> Result<RouteResult> {
     // Config parse errors can contain snippets of the user's config.
     let router = mesh_router(&pending.config, &pending.db, &pending.cwd)
         .map_err(|_| anyhow::anyhow!("Could not load worker configuration or blackboard"))?;
+    let job_id = status.job_id.clone();
+    let mut set_running = |running| {
+        let state = if running {
+            State::Running
+        } else {
+            State::Queued
+        };
+        if status.state != state {
+            status.set_state(directory, state).map_err(|err| {
+                MeshError::Subprocess(format!("Could not publish job status: {err}"))
+            })?;
+        }
+        Ok(())
+    };
     Ok(router
-        .route_agent(pending.request, AgentRun { job_id, directory })
+        .route_agent(
+            pending.request,
+            AgentRun {
+                job_id: &job_id,
+                directory,
+                set_running: &mut set_running,
+            },
+        )
         .await?)
 }
 
@@ -391,7 +416,7 @@ mod tests {
         };
         let directory = jobs.root.join(&status.job_id);
         fs::create_dir_all(&directory).unwrap();
-        let lease = private_file(&directory.join("worker.lock")).unwrap();
+        let lease = private_file(&directory.join(WORKER_LOCK_FILE)).unwrap();
         lease.lock_exclusive().unwrap();
         write_json(&directory, "status.json", &status).unwrap();
         write_json(&directory, "request.json", pending).unwrap();

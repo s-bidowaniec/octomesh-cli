@@ -37,6 +37,8 @@ pub struct PeerConfig {
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
     #[serde(default)]
+    pub max_concurrent: Option<u32>,
+    #[serde(default)]
     pub env: HashMap<String, String>,
 }
 
@@ -54,6 +56,18 @@ fn default_max_depth() -> u32 {
 
 fn default_cooldown_secs() -> u64 {
     300
+}
+
+fn default_queue_timeout_secs() -> u64 {
+    300
+}
+
+pub(crate) fn default_max_concurrent(peer: &str) -> u32 {
+    if peer == "codex" {
+        2
+    } else {
+        1
+    }
 }
 
 fn default_adapter_runner() -> Vec<String> {
@@ -84,6 +98,10 @@ pub struct MeshConfig {
     pub agent_timeout_secs: u64,
     #[serde(default)]
     pub agent_memory_max: Option<String>,
+    #[serde(default = "default_queue_timeout_secs")]
+    pub queue_timeout_secs: u64,
+    #[serde(default)]
+    pub failover_when_busy: bool,
     #[serde(default)]
     pub roles: HashMap<String, Vec<String>>,
     #[serde(default)]
@@ -123,7 +141,17 @@ impl MeshConfig {
                 "deny_paths must contain absolute paths".to_string(),
             ));
         }
+        if !(1..=u32::MAX as u64).contains(&self.queue_timeout_secs) {
+            return Err(ConfigError::Validation(
+                "queue_timeout_secs must be between 1 and 4294967295 seconds".into(),
+            ));
+        }
         for (name, peer) in &self.peers {
+            if peer.max_concurrent == Some(0) {
+                return Err(ConfigError::Validation(format!(
+                    "peer '{name}' max_concurrent must be positive"
+                )));
+            }
             for secs in [
                 peer.timeout_secs,
                 self.timeout_for(peer, RequestMode::Agent),
@@ -178,6 +206,13 @@ impl MeshConfig {
             .unwrap_or(self.default_cooldown_secs)
     }
 
+    pub fn max_concurrent_for_peer(&self, peer_name: &str) -> u32 {
+        self.peers
+            .get(peer_name)
+            .and_then(|peer| peer.max_concurrent)
+            .unwrap_or_else(|| default_max_concurrent(peer_name))
+    }
+
     pub fn timeout_for(&self, peer: &PeerConfig, mode: RequestMode) -> u64 {
         match mode {
             RequestMode::Quick => peer.timeout_secs,
@@ -203,6 +238,7 @@ mod tests {
                 model: None,
                 agent_args: vec![],
                 cooldown_secs: None,
+                max_concurrent: None,
                 env: HashMap::new(),
             },
         );
@@ -216,6 +252,8 @@ mod tests {
             deny_paths: vec![],
             agent_timeout_secs: 5400,
             agent_memory_max: None,
+            queue_timeout_secs: 300,
+            failover_when_busy: false,
             roles,
             peers,
         }

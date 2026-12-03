@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
+
+import pytest
 
 from octomesh_adapters.base import ErrorCode
 from octomesh_adapters.runner import ADAPTER_REGISTRY, dispatch
@@ -11,6 +14,93 @@ from octomesh_adapters.runner import ADAPTER_REGISTRY, dispatch
 def test_all_four_cli_adapters_registered():
     for name in ("mock", "claude", "vibe", "codex", "agy"):
         assert name in ADAPTER_REGISTRY
+
+
+@pytest.mark.parametrize("vendor", ["vibe", "claude", "codex", "agy"])
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        (
+            "Reading API keys from the system keyring…\n"
+            "pydantic_core._pydantic_core.ValidationError: 1 validation error\n"
+            "  Input should be a valid string [type=string_type, "
+            "input_value={'raw_status_code': 502}, input_type=dict]",
+            ErrorCode.TRANSIENT,
+        ),
+        ("unexpected status 503 Service Unavailable", ErrorCode.TRANSIENT),
+        ('API Error: 529 {"error":{"type":"overloaded_error"}}', ErrorCode.TRANSIENT),
+        ("Error: model is overloaded", ErrorCode.TRANSIENT),
+        ("Request timed out", ErrorCode.TIMEOUT),
+        ("HTTP 408 Request Timeout", ErrorCode.TIMEOUT),
+        ("HTTP 504 Gateway Timeout", ErrorCode.TRANSIENT),
+        ("Error: HTTP 401 Unauthorized", ErrorCode.AUTH_ERROR),
+        ("API Error: 403 Forbidden", ErrorCode.EXEC_ERROR),
+        ("HTTP 403 Forbidden: permission_denied on this resource", ErrorCode.EXEC_ERROR),
+        ("HTTP 403 Forbidden: invalid API key", ErrorCode.AUTH_ERROR),
+        ("HTTP 403 Forbidden: quota exhausted", ErrorCode.RATE_LIMITED),
+        ("HTTP 403 Forbidden: quota_exceeded", ErrorCode.RATE_LIMITED),
+        ("HTTP 403 Forbidden: rate limit exceeded", ErrorCode.RATE_LIMITED),
+        ("invalid_api_key", ErrorCode.AUTH_ERROR),
+        ("Login required", ErrorCode.AUTH_ERROR),
+        ("HTTP 429: Too many requests", ErrorCode.RATE_LIMITED),
+        (
+            "Reading API keys from the system keyring…\nError: invalid CLI option",
+            ErrorCode.EXEC_ERROR,
+        ),
+    ],
+)
+def test_native_cli_stderr_classification(vendor, stderr, expected):
+    fake_proc = CompletedProcess(args=[vendor], returncode=1, stdout="", stderr=stderr)
+    with (
+        patch("shutil.which", return_value=f"/usr/bin/{vendor}"),
+        patch("subprocess.run", return_value=fake_proc),
+    ):
+        response = dispatch(json.dumps({"peer": vendor, "adapter": vendor, "prompt": "Review"}))
+
+    assert response.status == expected
+    assert response.error_message == stderr
+
+
+@pytest.mark.parametrize(
+    ("stderr", "stdout", "expected"),
+    [
+        ("HTTP 500", "HTTP 401 Unauthorized", ErrorCode.AUTH_ERROR),
+        ("HTTP 401 Unauthorized\nHTTP 503", "", ErrorCode.AUTH_ERROR),
+        ("HTTP 502", "HTTP 429 Too Many Requests", ErrorCode.RATE_LIMITED),
+        ("HTTP 429\nHTTP 500", "invalid API key\nHTTP 401", ErrorCode.AUTH_ERROR),
+        ("HTTP 403 Forbidden", "Quota exhausted", ErrorCode.RATE_LIMITED),
+        ("HTTP 403 Forbidden", "HTTP 503", ErrorCode.TRANSIENT),
+    ],
+)
+def test_native_cli_prioritizes_errors_across_outputs(stderr, stdout, expected):
+    fake_proc = CompletedProcess(args=["claude"], returncode=1, stdout=stdout, stderr=stderr)
+    with (
+        patch("shutil.which", return_value="claude"),
+        patch("subprocess.run", return_value=fake_proc),
+    ):
+        response = dispatch(json.dumps({"peer": "claude", "adapter": "claude", "prompt": "Review"}))
+
+    assert response.status == expected
+
+
+@pytest.mark.parametrize(
+    ("last_msg", "stderr", "expected"),
+    [
+        ("invalid_api_key", "", ErrorCode.AUTH_ERROR),
+        ("overloaded_error", "", ErrorCode.TRANSIENT),
+        ("HTTP 401 Unauthorized", "HTTP 503 Service Unavailable", ErrorCode.AUTH_ERROR),
+    ],
+)
+def test_codex_classifies_last_message_on_failure(last_msg, stderr, expected):
+    def run(cmd, **kwargs):
+        Path(cmd[cmd.index("-o") + 1]).write_text(last_msg, encoding="utf-8")
+        return CompletedProcess(args=cmd, returncode=1, stdout="", stderr=stderr)
+
+    with patch("shutil.which", return_value="codex"), patch("subprocess.run", side_effect=run):
+        response = dispatch(json.dumps({"peer": "codex", "adapter": "codex", "prompt": "Review"}))
+
+    assert response.status == expected
+    assert response.error_message == (stderr or last_msg)
 
 
 def test_mock_adapter_ok_and_readonly_context():
