@@ -1,6 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestMode {
+    #[default]
+    Quick,
+    Agent,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AdapterErrorCode {
@@ -44,6 +52,12 @@ pub struct AdapterRequest {
     pub depth: u32,
     pub include_diff: bool,
     pub readonly: bool,
+    #[serde(default)]
+    pub mode: RequestMode,
+    #[serde(default)]
+    pub deny_paths: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub timeout_secs: u64,
     #[serde(default)]
     pub command: Option<String>,

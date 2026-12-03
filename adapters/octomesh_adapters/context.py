@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -61,6 +62,8 @@ def build_augmented_prompt(
     readonly: bool,
     include_diff: bool,
     working_dir: str,
+    agent_peer: str | None = None,
+    deny_paths: list[str] | None = None,
 ) -> str:
     parts = [
         f"[Octomesh Delegation | caller={caller} | depth={depth} | readonly={readonly}]",
@@ -69,6 +72,18 @@ def build_augmented_prompt(
         parts.append(
             "CONSTRAINT: Operate in STRICT READ-ONLY mode. "
             "Do NOT modify, create, or delete any files."
+        )
+    if agent_peer:
+        parts.append(
+            f"You are Octomesh peer {agent_peer}. Work in {json.dumps(working_dir)}. "
+            "For delegation use mesh_ask if configured, or run \"$OCTOMESH_BIN\" ask. "
+            "Use your own peer identity and increment the depth when forwarding. "
+            "Use mesh_job_result or \"$OCTOMESH_BIN\" job result to collect an agent job."
+        )
+    if deny_paths:
+        parts.append(
+            "HARD RULE: Never read, write, execute from, or delegate work in these paths "
+            f"or their descendants, including through symlinks: {json.dumps(deny_paths)}"
         )
     parts.append(prompt)
 

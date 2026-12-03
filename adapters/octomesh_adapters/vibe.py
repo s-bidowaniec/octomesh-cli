@@ -5,7 +5,6 @@ import shutil
 import subprocess
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
-from .context import build_augmented_prompt
 
 RATE_LIMIT_MARKERS = (
     "rate limit",
@@ -40,23 +39,21 @@ class VibeAdapter(BaseAdapter):
                 adapter=self.name,
             )
 
-        full_prompt = build_augmented_prompt(
-            request.prompt,
-            caller=request.caller,
-            depth=request.depth,
-            readonly=request.readonly,
-            include_diff=request.include_diff,
-            working_dir=request.working_dir,
-        )
-
-        cmd = [binary, "--prompt", full_prompt, "--output", "text"]
-        if request.working_dir and "--workdir" not in request.args:
+        args = request.native_args
+        cmd = [binary, "--prompt", request.augmented_prompt(), "--output", "text"]
+        if request.working_dir and "--workdir" not in args:
             cmd.extend(["--workdir", request.working_dir])
-        if request.readonly and "--agent" not in request.args:
-            cmd.extend(["--agent", "ask"])
-        elif not request.readonly and "--agent" not in request.args:
+        if request.is_agent:
+            cmd.extend(["--trust", "--agent", "auto-approve", "--auto-approve"])
+        elif request.readonly:
+            cmd.extend([
+                "--agent", "ask", "--enabled-tools", "read_file", "--enabled-tools", "grep",
+            ])
+        elif "--agent" not in args:
             cmd.extend(["--agent", "accept-edits"])
-        cmd.extend(request.args)
+        if request.model:
+            cmd.extend(["--model", request.model])
+        cmd.extend(args)
 
         env = {**os.environ, **request.env}
         try:
@@ -64,6 +61,7 @@ class VibeAdapter(BaseAdapter):
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=request.timeout_secs,

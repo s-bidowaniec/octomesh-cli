@@ -5,7 +5,6 @@ import shutil
 import subprocess
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
-from .context import build_augmented_prompt
 
 RATE_LIMIT_MARKERS = (
     "rate limit",
@@ -46,28 +45,25 @@ class AgyAdapter(BaseAdapter):
                 adapter=self.name,
             )
 
-        full_prompt = build_augmented_prompt(
-            request.prompt,
-            caller=request.caller,
-            depth=request.depth,
-            readonly=request.readonly,
-            include_diff=request.include_diff,
-            working_dir=request.working_dir,
-        )
-
+        args = request.native_args
         cmd = [
             binary,
             "--print",
-            full_prompt,
+            request.augmented_prompt(),
             "--output-format",
             "text",
-            "--disable-slash-commands",
             "--print-timeout",
             f"{request.timeout_secs}s",
-            *request.args,
         ]
-        if "--mode" not in cmd:
+        if request.is_agent:
+            cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
+        else:
+            cmd.extend(["--disable-slash-commands", "--sandbox"])
+        if not request.is_agent and "--mode" not in args:
             cmd.extend(["--mode", "plan" if request.readonly else "auto"])
+        if request.model:
+            cmd.extend(["--model", request.model])
+        cmd.extend(args)
 
         env = {**os.environ, **request.env}
         try:
@@ -75,6 +71,7 @@ class AgyAdapter(BaseAdapter):
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=request.timeout_secs,

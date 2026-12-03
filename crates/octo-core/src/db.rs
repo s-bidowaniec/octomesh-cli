@@ -100,6 +100,44 @@ pub struct Blackboard {
     conn: Arc<Mutex<Connection>>,
 }
 
+pub(crate) struct PeerLease<'a> {
+    board: &'a Blackboard,
+    peer: &'a str,
+    stamp: String,
+}
+
+impl PeerLease<'_> {
+    pub(crate) fn finish(
+        &self,
+        health: PeerHealth,
+        cooldown_secs: Option<u64>,
+        error: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.board.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let now = Utc::now();
+        let until = cooldown_secs.map(|secs| (now + Duration::seconds(secs as i64)).to_rfc3339());
+        conn.execute(
+            "UPDATE peer_health SET health = ?3, cooldown_until = ?4, last_error = ?5,
+             updated_at = ?6 WHERE peer_name = ?1 AND updated_at = ?2 AND health = 'busy'",
+            params![
+                self.peer,
+                self.stamp,
+                health.as_str(),
+                until,
+                error,
+                now.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for PeerLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.finish(PeerHealth::Ready, None, None);
+    }
+}
+
 impl Blackboard {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         if let Some(parent) = path.as_ref().parent() {
@@ -208,7 +246,35 @@ impl Blackboard {
         Ok(())
     }
 
-    /// Returns true if the peer is available right now (automatically clears expired cooldowns).
+    pub(crate) fn claim_peer<'a>(
+        &'a self,
+        peer: &'a str,
+        lease_secs: u64,
+    ) -> Result<Option<PeerLease<'a>>, DbError> {
+        // A busy peer uses the same expiry field as a cooldown. This lets
+        // another worker claim the peer if the lease holder exits abruptly.
+        let now = Utc::now();
+        let stamp = now.to_rfc3339();
+        let deadline = (now + Duration::seconds(lease_secs as i64)).to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let claimed = conn.execute(
+            "INSERT INTO peer_health (peer_name, health, cooldown_until, last_error, updated_at)
+             VALUES (?1, 'busy', ?3, NULL, ?2)
+             ON CONFLICT(peer_name) DO UPDATE SET health = 'busy',
+                 cooldown_until = excluded.cooldown_until, last_error = NULL,
+                 updated_at = excluded.updated_at
+             WHERE peer_health.health = 'ready'
+                 OR julianday(peer_health.cooldown_until) <= julianday(excluded.updated_at)",
+            params![peer, stamp, deadline],
+        )?;
+        Ok((claimed != 0).then(|| PeerLease {
+            board: self,
+            peer,
+            stamp,
+        }))
+    }
+
+    /// Returns true if the peer is available right now, including after a lease expires.
     pub fn is_peer_available(&self, peer_name: &str) -> Result<bool, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let now = Utc::now();
@@ -231,13 +297,6 @@ impl Blackboard {
                     if cd_time > now {
                         return Ok(false);
                     }
-                    // Cooldown expired: promote peer back to ready
-                    conn.execute(
-                        "UPDATE peer_health
-                         SET health = 'ready', cooldown_until = NULL, updated_at = ?2
-                         WHERE peer_name = ?1",
-                        params![peer_name, now.to_rfc3339()],
-                    )?;
                     return Ok(true);
                 }
                 Ok(matches!(health, PeerHealth::Ready))
@@ -319,7 +378,9 @@ impl Blackboard {
                 if let Ok(parsed) = DateTime::parse_from_rfc3339(&cd_str) {
                     let utc_dt = parsed.with_timezone(&Utc);
                     if utc_dt > now {
-                        cooldown_until = Some(utc_dt);
+                        if health != PeerHealth::Busy {
+                            cooldown_until = Some(utc_dt);
+                        }
                     } else {
                         health = PeerHealth::Ready;
                     }
@@ -340,33 +401,22 @@ impl Blackboard {
         Ok(out)
     }
 
-    pub fn record_task(
-        &self,
-        id: &str,
-        caller: &str,
-        target: &str,
-        resolved_peer: &str,
-        depth: u32,
-        status: &str,
-        prompt: &str,
-        error_message: Option<&str>,
-    ) -> Result<(), DbError> {
+    pub fn record_task(&self, task: &TaskHistoryRow) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let preview: String = prompt.chars().take(160).collect();
         conn.execute(
             "INSERT INTO task_history
              (id, caller, target, resolved_peer, depth, status, prompt_preview, error_message, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                id,
-                caller,
-                target,
-                resolved_peer,
-                depth,
-                status,
-                preview,
-                error_message,
-                Utc::now().to_rfc3339()
+                task.id,
+                task.caller,
+                task.target,
+                task.resolved_peer,
+                task.depth,
+                task.status,
+                task.prompt_preview,
+                task.error_message,
+                task.created_at.to_rfc3339()
             ],
         )?;
         Ok(())
@@ -536,5 +586,35 @@ impl Blackboard {
             unread,
             marked_read,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_busy_lease_can_be_reclaimed() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let old = board.claim_peer("peer", 60).unwrap().unwrap();
+        assert!(board.claim_peer("peer", 60).unwrap().is_none());
+        let past = (Utc::now() - Duration::seconds(1)).to_rfc3339();
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE peer_health SET cooldown_until = ?1 WHERE peer_name = 'peer'",
+                params![past],
+            )
+            .unwrap();
+
+        let current = board.claim_peer("peer", 60).unwrap().unwrap();
+        old.finish(PeerHealth::Ready, None, None).unwrap();
+        drop(old);
+        assert!(board.claim_peer("peer", 60).unwrap().is_none());
+
+        current.finish(PeerHealth::Ready, None, None).unwrap();
+        assert!(board.claim_peer("peer", 60).unwrap().is_some());
     }
 }

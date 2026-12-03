@@ -5,7 +5,6 @@ import shutil
 import subprocess
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
-from .context import build_augmented_prompt
 
 RATE_LIMIT_MARKERS = (
     "rate limit",
@@ -46,21 +45,22 @@ class ClaudeAdapter(BaseAdapter):
                 adapter=self.name,
             )
 
-        full_prompt = build_augmented_prompt(
-            request.prompt,
-            caller=request.caller,
-            depth=request.depth,
-            readonly=request.readonly,
-            include_diff=request.include_diff,
-            working_dir=request.working_dir,
-        )
-
-        cmd = [binary, "-p", full_prompt, *request.args]
-        if request.readonly:
-            if "--allowedTools" not in cmd and "--allowed-tools" not in cmd:
-                cmd.extend(["--allowedTools", "Read,Grep,Glob"])
-            if "--permission-mode" not in cmd:
-                cmd.extend(["--permission-mode", "plan"])
+        cmd = [binary, "-p", request.augmented_prompt()]
+        if request.is_agent:
+            cmd.extend(["--permission-mode", "bypassPermissions"])
+        elif request.readonly:
+            cmd.extend([
+                "--permission-mode", "plan", "--tools", "Read,Grep,Glob",
+                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            ])
+        elif not any(
+            arg == "--permission-mode" or arg.startswith("--permission-mode=")
+            for arg in request.native_args
+        ):
+            cmd.extend(["--permission-mode", "dontAsk"])
+        if request.model:
+            cmd.extend(["--model", request.model])
+        cmd.extend(request.native_args)
 
         env = {**os.environ, **request.env}
         try:
@@ -68,6 +68,7 @@ class ClaudeAdapter(BaseAdapter):
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=request.timeout_secs,

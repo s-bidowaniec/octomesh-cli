@@ -1,5 +1,6 @@
 use octo_core::{
-    Blackboard, MeshConfig, MeshError, MeshRouter, PeerConfig, PeerHealth, RouteRequest,
+    Blackboard, MeshConfig, MeshError, MeshRouter, PeerConfig, PeerHealth, RequestMode,
+    RouteRequest,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,6 +24,9 @@ fn test_config() -> MeshConfig {
             command: None,
             args: vec![],
             timeout_secs: 5,
+            agent_timeout_secs: None,
+            agent_args: vec![],
+            model: None,
             cooldown_secs: Some(120),
             env: HashMap::new(),
         },
@@ -34,6 +38,9 @@ fn test_config() -> MeshConfig {
             command: None,
             args: vec![],
             timeout_secs: 5,
+            agent_timeout_secs: None,
+            agent_args: vec![],
+            model: None,
             cooldown_secs: Some(120),
             env: HashMap::new(),
         },
@@ -62,6 +69,10 @@ fn test_config() -> MeshConfig {
         ],
         roles,
         peers,
+        adapter_runner_dir: None,
+        deny_paths: vec![],
+        agent_timeout_secs: 5400,
+        agent_memory_max: None,
     }
 }
 
@@ -80,6 +91,8 @@ async fn test_automatic_failover_on_rate_limit_and_cooldown_persistence() {
             depth: 1,
             include_diff: false,
             readonly: true,
+            mode: RequestMode::Quick,
+            working_dir: None,
         })
         .await
         .expect("failover to mock_backup should succeed");
@@ -108,6 +121,8 @@ async fn test_automatic_failover_on_rate_limit_and_cooldown_persistence() {
             depth: 1,
             include_diff: false,
             readonly: true,
+            mode: RequestMode::Quick,
+            working_dir: None,
         })
         .await
         .expect("second request should route directly to mock_backup");
@@ -131,6 +146,8 @@ async fn test_anti_loop_guard_rejects_depth_and_self_invocation() {
             depth: 3,
             include_diff: false,
             readonly: true,
+            mode: RequestMode::Quick,
+            working_dir: None,
         })
         .await
         .expect_err("depth 3 must be rejected");
@@ -152,6 +169,8 @@ async fn test_anti_loop_guard_rejects_depth_and_self_invocation() {
             depth: 1,
             include_diff: false,
             readonly: false,
+            mode: RequestMode::Quick,
+            working_dir: None,
         })
         .await
         .expect_err("self invocation must be rejected");
@@ -173,6 +192,8 @@ async fn test_anti_loop_guard_rejects_depth_and_self_invocation() {
             depth: 1,
             include_diff: false,
             readonly: true,
+            mode: RequestMode::Quick,
+            working_dir: None,
         })
         .await
         .expect_err("inherited depth > max_depth must be rejected");
@@ -199,6 +220,8 @@ async fn test_reset_peer_health_clears_cooldown() {
             depth: 0,
             include_diff: false,
             readonly: true,
+            mode: RequestMode::Quick,
+            working_dir: None,
         })
         .await
         .expect("failover succeeds");
