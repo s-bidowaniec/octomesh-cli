@@ -7,24 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
-
-RATE_LIMIT_MARKERS = (
-    "rate limit",
-    "rate_limit",
-    "429",
-    "too many requests",
-    "quota",
-    "usage limit",
-    "insufficient_quota",
-    "overloaded",
-)
-AUTH_MARKERS = (
-    "unauthorized",
-    "authentication",
-    "not logged in",
-    "invalid_api_key",
-    "401",
-)
+from .errors import classify_cli_error
 
 
 class CodexAdapter(BaseAdapter):
@@ -95,17 +78,10 @@ class CodexAdapter(BaseAdapter):
         finally:
             out_path.unlink(missing_ok=True)
 
-        combined_lower = f"{proc.stdout}\n{proc.stderr}\n{last_msg}".lower()
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or last_msg).strip()
-            if any(m in combined_lower for m in RATE_LIMIT_MARKERS):
-                status = ErrorCode.RATE_LIMITED
-            elif any(m in combined_lower for m in AUTH_MARKERS):
-                status = ErrorCode.AUTH_ERROR
-            else:
-                status = ErrorCode.EXEC_ERROR
+            err = proc.stderr.strip() or proc.stdout.strip() or last_msg
             return AdapterResponse(
-                status=status,
+                status=classify_cli_error(proc.stderr, proc.stdout, last_msg),
                 error_message=err or f"Exited with code {proc.returncode}",
                 peer=request.peer,
                 adapter=self.name,

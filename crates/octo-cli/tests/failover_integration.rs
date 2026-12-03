@@ -28,6 +28,7 @@ fn test_config() -> MeshConfig {
             agent_args: vec![],
             model: None,
             cooldown_secs: Some(120),
+            max_concurrent: None,
             env: HashMap::new(),
         },
     );
@@ -42,6 +43,7 @@ fn test_config() -> MeshConfig {
             agent_args: vec![],
             model: None,
             cooldown_secs: Some(120),
+            max_concurrent: None,
             env: HashMap::new(),
         },
     );
@@ -73,6 +75,8 @@ fn test_config() -> MeshConfig {
         deny_paths: vec![],
         agent_timeout_secs: 5400,
         agent_memory_max: None,
+        queue_timeout_secs: 300,
+        failover_when_busy: false,
     }
 }
 

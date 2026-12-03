@@ -40,15 +40,53 @@ For a custom DB outside `.octomesh/`, the job directory is in a
 `events.jsonl` records peer attempts and their outcomes, and `result.json`
 holds the final response or error. These files are local to the host.
 An interrupted worker is reported on the next poll. Any result it already
-published remains available. The peer reservation expires after its attempt
-timeout and cleanup grace period.
+published remains available.
+
+## Peer concurrency and queueing
+
+Each peer has its own pool of expiring leases. Set `max_concurrent` under
+the peer to size the pool. It defaults to 2 for the peer named `codex` and
+1 for other peers. A running job or quick request owns a stamped lease
+for its current peer and can release only that lease. Retries renew it.
+After a worker crash the lease expires at the attempt deadline plus
+30 seconds of cleanup grace.
+
+Agent workers join a persistent FIFO queue on the first eligible peer
+in the order they reach that peer's queue.
+Admission and lease acquisition are atomic across processes. Quick requests
+try the next peer if capacity is reserved by running or queued work.
+Set `failover_when_busy = true` to let agent requests also try later peers
+immediately. Caller exclusions and active cooldowns still apply.
+
+`queue_timeout_secs` defaults to 300 and bounds each wait for a peer.
+Jobs start `queued`, become `running` on admission, and finish as
+`succeeded`, `failed`, `cancelled`, or `interrupted`. A later peer
+attempt may put a job back in `queued`. A queue timeout fails the job.
+Cancelling a queued job withdraws its queue entry without starting an
+attempt. Admission removes expired entries and skips queue heads whose
+worker lock has been released, preserving FIFO order for live jobs.
+`octo status` and `mesh_status` show each peer's occupied slots,
+configured capacity, and current queue length.
+
+## State DB upgrade
+
+The first open with the new binary automatically migrates the SQLite
+schema to version 2. Existing cooldowns and history are preserved.
+Active legacy reservations count as occupied slots until their original
+deadline. Drain old workers and restart long-lived MCP servers before
+switching binaries so all processes sharing the DB use the same lease
+tables. Back up the DB before upgrading. Restore that backup for a rollback.
 
 ## Routing and filesystem access
 
-- Role routing honours caller and ancestor exclusions, active peer
-  reservations, and cooldowns. Agent mode skips D-Bus peers. On a vendor
-  error or timeout, the next eligible peer receives the same instructions.
-  Any edits made by an earlier attempt remain in the working directory.
+- Agent mode skips D-Bus peers. HTTP 5xx responses (including 504 Gateway
+  Timeout) and overload from native CLI adapters retry on the same peer
+  up to twice, with 250 ms and 500 ms delays and no cooldown. Execution
+  timeouts, auth failures, and rate limits start a peer cooldown and
+  proceed to failover. After retries are exhausted or a peer returns
+  another error, role routing tries the next eligible peer. Any edits
+  from an earlier attempt remain in the working directory when a request
+  retries or fails over.
 - For nested calls, register `octo mcp-serve` in the vendor's MCP settings
   or have the agent invoke `"$OCTOMESH_BIN" ask …` from its shell. Preserve
   the inherited environment when launching the MCP server or CLI. The
@@ -89,6 +127,8 @@ Add these keys to the top-level section of the existing
 
 ```toml
 agent_timeout_secs = 5400
+queue_timeout_secs = 300
+failover_when_busy = false
 deny_paths = ["/path/to/protected-worktree"]
 # Optional, when a systemd user manager is available
 # agent_memory_max = "8G"
@@ -98,6 +138,7 @@ Add these keys within the existing `[peers.codex]` section.
 
 ```toml
 model = "gpt-6.2-sol"
+max_concurrent = 2
 # Optional per-peer override
 # agent_timeout_secs = 3600
 ```
