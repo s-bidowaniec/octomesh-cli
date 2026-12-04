@@ -13,9 +13,10 @@ pre-commit = "4.3.0"
 pip-audit = "2.9.0"
 
 [rust]
-channel = "1.88.0"
+channel = "1.96.0"
+# Default MSRV for the generated Cargo workspace.
 msrv = "1.88"
-cargo-deny = "0.18.3"
+cargo-deny = "0.20.2"
 
 [binaries]
 just = "1.43.1"
@@ -35,9 +36,9 @@ linux_arm64 = "654c935542c89f565aabe7bf7c6c500830f116c114f0aeb509d2460c1ac2e6da"
 
 [actions]
 "actions/checkout" = "11bd71901bbe5b1630ceea73d27597364c9af683"            # v4.2.2
-"dtolnay/rust-toolchain" = "5445741acf05630efa19e221cc588ebe0842b13d"      # 1.88.0
+"dtolnay/rust-toolchain" = "3cfd829add0beb9cf7406e52147d74ad3db19d01"      # 1.96.0
 "Swatinem/rust-cache" = "98c8021b550208e191a6a3145459bfc9fb29c4c0"         # v2.8.0
-"EmbarkStudios/cargo-deny-action" = "30f817c6f72275c6d54dc744fbca09ebc958599f"  # v2.0.12
+"EmbarkStudios/cargo-deny-action" = "3c6349835b2b7b196a839186cb8b78e02f7b5f25"  # v2.1.1
 "actions/upload-artifact" = "ea165f8d65b6e75b540449e92b4886f43607fa02"     # v4.6.2
 "extractions/setup-just" = "e33e0265a09d6d736e2ee1e0eb685ef1de4669ff"      # v3.0.0
 

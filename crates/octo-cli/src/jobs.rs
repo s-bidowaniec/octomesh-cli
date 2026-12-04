@@ -446,7 +446,9 @@ mod tests {
             }
             assert!(jobs.result(&status.job_id).unwrap().1.is_none());
 
-            drop(lease);
+            // A subprocess spawned by a parallel test can briefly inherit the
+            // descriptor. Release the fixture lock before reading the status.
+            FileExt::unlock(&lease).unwrap();
             let (status, result) = jobs.result(&status.job_id).unwrap();
             assert!(status.state == State::Interrupted);
             let result = result.unwrap();

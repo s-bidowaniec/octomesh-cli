@@ -2,6 +2,7 @@
 name = "octo-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -16,7 +17,7 @@ chrono.workspace = true
 clap.workspace = true
 fs2.workspace = true
 libc.workspace = true
-octo-core = { path = "../octo-core" }
+octo-core = { version = "0.1.0", path = "../octo-core" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

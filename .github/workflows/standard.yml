@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   standard:
-    uses: s-bidowaniec/agent-repo-template/.github/workflows/reusable-conformance.yml@3c9914e8c6aa5c3a170e29fa11c309d6944cf46a # v1.0.0rc17
+    uses: s-bidowaniec/agent-repo-template/.github/workflows/reusable-conformance.yml@6ca29b16ca247e3902cc5d1d7e5496a13e1df62b # v1.0.0rc18
     with:
-      standard-sha: 3c9914e8c6aa5c3a170e29fa11c309d6944cf46a
+      standard-sha: 6ca29b16ca247e3902cc5d1d7e5496a13e1df62b
       standard-repo: s-bidowaniec/agent-repo-template

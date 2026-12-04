@@ -1,4 +1,4 @@
-<!-- Managed by agent-repo-template 1.0.0rc17. Do not edit; request changes upstream. -->
+<!-- Managed by agent-repo-template 1.0.0rc18. Do not edit; request changes upstream. -->
 # Coding style for humans and LLM agents
 
 These rules make code easy to read in small pieces, safe to change without hidden context, and quick to verify.
