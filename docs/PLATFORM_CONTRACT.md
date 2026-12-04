@@ -1,4 +1,4 @@
-<!-- Managed by agent-repo-template 1.0.0rc17. Do not edit; request changes upstream. -->
+<!-- Managed by agent-repo-template 1.0.0rc18. Do not edit; request changes upstream. -->
 # Platform contract v1
 
 This contract lets tools in separate repositories, written in Python or Rust, work together and stay predictable for LLM agents.

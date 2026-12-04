@@ -27,7 +27,7 @@ dev = [
 default-groups = ["dev"]
 
 [tool.uv.sources]
-repo-standard = { git = "https://github.com/s-bidowaniec/agent-repo-template.git", rev = "3c9914e8c6aa5c3a170e29fa11c309d6944cf46a" }
+repo-standard = { git = "https://github.com/s-bidowaniec/agent-repo-template.git", rev = "6ca29b16ca247e3902cc5d1d7e5496a13e1df62b" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["adapters/octomesh_adapters"]

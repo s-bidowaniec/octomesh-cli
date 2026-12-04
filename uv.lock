@@ -718,7 +718,7 @@ dev = [
     { name = "pip-audit", specifier = "==2.9.0" },
     { name = "pre-commit", specifier = "==4.3.0" },
     { name = "pytest", specifier = "==9.0.3" },
-    { name = "repo-standard", git = "https://github.com/s-bidowaniec/agent-repo-template.git?rev=3c9914e8c6aa5c3a170e29fa11c309d6944cf46a" },
+    { name = "repo-standard", git = "https://github.com/s-bidowaniec/agent-repo-template.git?rev=6ca29b16ca247e3902cc5d1d7e5496a13e1df62b" },
     { name = "ruff", specifier = "==0.14.6" },
     { name = "types-pyyaml", specifier = ">=6" },
 ]
@@ -1172,8 +1172,8 @@ wheels = [
 
 [[package]]
 name = "repo-standard"
-version = "1.0.0rc17"
-source = { git = "https://github.com/s-bidowaniec/agent-repo-template.git?rev=3c9914e8c6aa5c3a170e29fa11c309d6944cf46a#3c9914e8c6aa5c3a170e29fa11c309d6944cf46a" }
+version = "1.0.0rc18"
+source = { git = "https://github.com/s-bidowaniec/agent-repo-template.git?rev=6ca29b16ca247e3902cc5d1d7e5496a13e1df62b#6ca29b16ca247e3902cc5d1d7e5496a13e1df62b" }
 dependencies = [
     { name = "copier" },
     { name = "jsonschema" },

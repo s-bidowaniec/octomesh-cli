@@ -1,5 +1,5 @@
 # Managed by Copier; do not edit by hand.
-_commit: v1.0.0rc17
+_commit: v1.0.0rc18
 _src_path: https://github.com/s-bidowaniec/agent-repo-template.git
 adopt_existing: true
 capabilities:
@@ -18,6 +18,6 @@ python_layout: python/src
 repo_owned_ci: true
 repo_owned_files: []
 review_policy: model-record
-standard_sha: 3c9914e8c6aa5c3a170e29fa11c309d6944cf46a
-standard_version: 1.0.0rc17
+standard_sha: 6ca29b16ca247e3902cc5d1d7e5496a13e1df62b
+standard_version: 1.0.0rc18
 visibility: public

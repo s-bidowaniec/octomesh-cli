@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Entry point for coding agents and humans. Keep this file under 120 lines; put detail in `docs/` and link it.
-Standard: **repo-standard/1.0.0rc17**, runtime contract **platform-contract/1** ([docs/PLATFORM_CONTRACT.md](docs/PLATFORM_CONTRACT.md)). Applicability profile and active exceptions: [.repo-standard.toml](.repo-standard.toml), [.standard/exceptions.toml](.standard/exceptions.toml).
+Standard: **repo-standard/1.0.0rc18**, runtime contract **platform-contract/1** ([docs/PLATFORM_CONTRACT.md](docs/PLATFORM_CONTRACT.md)). Applicability profile and active exceptions: [.repo-standard.toml](.repo-standard.toml), [.standard/exceptions.toml](.standard/exceptions.toml).
 
 ## Purpose
 

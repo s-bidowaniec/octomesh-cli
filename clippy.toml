@@ -1,4 +1,4 @@
-msrv = "1.88"
+# Clippy reads the MSRV from each crate's Cargo manifest.
 cognitive-complexity-threshold = 10
 too-many-arguments-threshold = 6
 allow-unwrap-in-tests = true
