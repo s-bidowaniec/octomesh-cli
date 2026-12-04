@@ -1,3 +1,5 @@
+"""Subprocess adapter for the agy CLI."""
+
 from __future__ import annotations
 
 import os
@@ -14,6 +16,7 @@ class AgyAdapter(BaseAdapter):
     name = "agy"
 
     def execute(self, request: AdapterRequest) -> AdapterResponse:
+        """Run agy and translate the result into an adapter response."""
         binary = request.command or "agy"
         if shutil.which(binary) is None:
             return AdapterResponse(
@@ -45,7 +48,8 @@ class AgyAdapter(BaseAdapter):
 
         env = {**os.environ, **request.env}
         try:
-            proc = subprocess.run(
+            # The command is configured by the caller and executed as an argument list.
+            proc = subprocess.run(  # noqa: S603
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,

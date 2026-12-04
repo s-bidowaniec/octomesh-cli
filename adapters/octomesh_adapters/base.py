@@ -1,3 +1,5 @@
+"""Request, response, and adapter types for the runner."""
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -9,6 +11,8 @@ from .context import build_augmented_prompt
 
 
 class ErrorCode(StrEnum):
+    """Status codes returned to the Rust CLI."""
+
     OK = "OK"
     RATE_LIMITED = "RATE_LIMITED"
     TIMEOUT = "TIMEOUT"
@@ -20,6 +24,8 @@ class ErrorCode(StrEnum):
 
 @dataclass
 class AdapterRequest:
+    """Input and execution settings for a delegation."""
+
     peer: str
     adapter: str
     prompt: str
@@ -38,14 +44,17 @@ class AdapterRequest:
 
     @property
     def is_agent(self) -> bool:
+        """Return whether native agent mode is allowed for this request."""
         return self.mode == "agent" and not self.readonly
 
     @property
     def native_args(self) -> list[str]:
+        """Return vendor arguments allowed by the request's permission mode."""
         # Vendor arguments can override the native permission controls.
         return [] if self.readonly else self.args
 
     def augmented_prompt(self) -> str:
+        """Add delegation context to the requested prompt."""
         return build_augmented_prompt(
             self.prompt,
             caller=self.caller,
@@ -59,6 +68,7 @@ class AdapterRequest:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AdapterRequest:
+        """Decode a request from the wire payload."""
         return cls(
             peer=str(data.get("peer", "unknown")),
             adapter=str(data.get("adapter", "mock")),
@@ -80,6 +90,8 @@ class AdapterRequest:
 
 @dataclass
 class AdapterResponse:
+    """Result of running an adapter."""
+
     status: ErrorCode
     output: str = ""
     error_message: str | None = None
@@ -88,6 +100,7 @@ class AdapterResponse:
     duration_ms: int = 0
 
     def to_dict(self) -> dict[str, Any]:
+        """Encode the response for the caller."""
         return {
             "status": self.status.value,
             "output": self.output,
@@ -99,6 +112,8 @@ class AdapterResponse:
 
 
 class BaseAdapter(ABC):
+    """Interface implemented by each adapter."""
+
     name: str = "base"
 
     @abstractmethod

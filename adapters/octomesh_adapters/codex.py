@@ -1,3 +1,5 @@
+"""Subprocess adapter for Codex."""
+
 from __future__ import annotations
 
 import os
@@ -15,7 +17,8 @@ class CodexAdapter(BaseAdapter):
 
     name = "codex"
 
-    def execute(self, request: AdapterRequest) -> AdapterResponse:
+    def execute(self, request: AdapterRequest) -> AdapterResponse:  # noqa: C901
+        """Run Codex and collect its final message."""
         binary = request.command or "codex"
         if shutil.which(binary) is None:
             return AdapterResponse(
@@ -50,7 +53,8 @@ class CodexAdapter(BaseAdapter):
 
         env = {**os.environ, **request.env}
         try:
-            proc = subprocess.run(
+            # The command is configured by the caller and executed as an argument list.
+            proc = subprocess.run(  # noqa: S603
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,

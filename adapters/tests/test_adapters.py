@@ -6,12 +6,11 @@ from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import pytest
-
 from octomesh_adapters.base import ErrorCode
 from octomesh_adapters.runner import ADAPTER_REGISTRY, dispatch
 
 
-def test_all_four_cli_adapters_registered():
+def test_all_four_cli_adapters_registered() -> None:
     for name in ("mock", "claude", "vibe", "codex", "agy"):
         assert name in ADAPTER_REGISTRY
 
@@ -49,7 +48,7 @@ def test_all_four_cli_adapters_registered():
         ),
     ],
 )
-def test_native_cli_stderr_classification(vendor, stderr, expected):
+def test_native_cli_stderr_classification(vendor: str, stderr: str, expected: ErrorCode) -> None:
     fake_proc = CompletedProcess(args=[vendor], returncode=1, stdout="", stderr=stderr)
     with (
         patch("shutil.which", return_value=f"/usr/bin/{vendor}"),
@@ -72,7 +71,9 @@ def test_native_cli_stderr_classification(vendor, stderr, expected):
         ("HTTP 403 Forbidden", "HTTP 503", ErrorCode.TRANSIENT),
     ],
 )
-def test_native_cli_prioritizes_errors_across_outputs(stderr, stdout, expected):
+def test_native_cli_prioritizes_errors_across_outputs(
+    stderr: str, stdout: str, expected: ErrorCode
+) -> None:
     fake_proc = CompletedProcess(args=["claude"], returncode=1, stdout=stdout, stderr=stderr)
     with (
         patch("shutil.which", return_value="claude"),
@@ -91,8 +92,10 @@ def test_native_cli_prioritizes_errors_across_outputs(stderr, stdout, expected):
         ("HTTP 401 Unauthorized", "HTTP 503 Service Unavailable", ErrorCode.AUTH_ERROR),
     ],
 )
-def test_codex_classifies_last_message_on_failure(last_msg, stderr, expected):
-    def run(cmd, **kwargs):
+def test_codex_classifies_last_message_on_failure(
+    last_msg: str, stderr: str, expected: ErrorCode
+) -> None:
+    def run(cmd: list[str], **_kwargs: object) -> CompletedProcess[str]:
         Path(cmd[cmd.index("-o") + 1]).write_text(last_msg, encoding="utf-8")
         return CompletedProcess(args=cmd, returncode=1, stdout="", stderr=stderr)
 
@@ -103,7 +106,7 @@ def test_codex_classifies_last_message_on_failure(last_msg, stderr, expected):
     assert response.error_message == (stderr or last_msg)
 
 
-def test_mock_adapter_ok_and_readonly_context():
+def test_mock_adapter_ok_and_readonly_context() -> None:
     payload = json.dumps(
         {
             "peer": "mock_backup",
@@ -123,7 +126,7 @@ def test_mock_adapter_ok_and_readonly_context():
     assert "Check edge cases" in resp.output
 
 
-def test_mock_adapter_detects_simulated_rate_limit():
+def test_mock_adapter_detects_simulated_rate_limit() -> None:
     payload = json.dumps(
         {
             "peer": "mock_primary",
@@ -139,7 +142,7 @@ def test_mock_adapter_detects_simulated_rate_limit():
     assert "429" in resp.error_message
 
 
-def test_mock_adapter_detects_simulated_timeout():
+def test_mock_adapter_detects_simulated_timeout() -> None:
     payload = json.dumps(
         {
             "peer": "mock_primary",
@@ -153,7 +156,7 @@ def test_mock_adapter_detects_simulated_timeout():
     assert resp.status == ErrorCode.TIMEOUT
 
 
-def test_unknown_adapter_returns_cli_not_found():
+def test_unknown_adapter_returns_cli_not_found() -> None:
     payload = json.dumps(
         {
             "peer": "ghost_peer",
@@ -165,7 +168,7 @@ def test_unknown_adapter_returns_cli_not_found():
     assert resp.status == ErrorCode.CLI_NOT_FOUND
 
 
-def test_claude_adapter_maps_weekly_limit_to_rate_limited():
+def test_claude_adapter_maps_weekly_limit_to_rate_limited() -> None:
     fake_proc = CompletedProcess(
         args=["claude"],
         returncode=1,
@@ -182,9 +185,10 @@ def test_claude_adapter_maps_weekly_limit_to_rate_limited():
             "readonly": True,
         }
     )
-    with patch("shutil.which", return_value="/usr/bin/claude"), patch(
-        "subprocess.run", return_value=fake_proc
-    ) as mock_run:
+    with (
+        patch("shutil.which", return_value="/usr/bin/claude"),
+        patch("subprocess.run", return_value=fake_proc) as mock_run,
+    ):
         resp = dispatch(payload)
 
     assert resp.status == ErrorCode.RATE_LIMITED
@@ -193,7 +197,7 @@ def test_claude_adapter_maps_weekly_limit_to_rate_limited():
     assert "plan" in called_cmd
 
 
-def test_agy_adapter_builds_readonly_and_auto_commands():
+def test_agy_adapter_builds_readonly_and_auto_commands() -> None:
     fake_proc = CompletedProcess(args=["agy"], returncode=0, stdout="OK from agy\n", stderr="")
     payload = json.dumps(
         {
@@ -206,9 +210,10 @@ def test_agy_adapter_builds_readonly_and_auto_commands():
             "timeout_secs": 45,
         }
     )
-    with patch("shutil.which", return_value="/usr/bin/agy"), patch(
-        "subprocess.run", return_value=fake_proc
-    ) as mock_run:
+    with (
+        patch("shutil.which", return_value="/usr/bin/agy"),
+        patch("subprocess.run", return_value=fake_proc) as mock_run,
+    ):
         resp = dispatch(payload)
 
     assert resp.status == ErrorCode.OK
@@ -221,7 +226,7 @@ def test_agy_adapter_builds_readonly_and_auto_commands():
     assert "45s" in called_cmd
 
 
-def test_vibe_adapter_builds_readonly_command():
+def test_vibe_adapter_builds_readonly_command() -> None:
     fake_proc = CompletedProcess(args=["vibe"], returncode=0, stdout="OK from vibe\n", stderr="")
     payload = json.dumps(
         {
@@ -233,9 +238,10 @@ def test_vibe_adapter_builds_readonly_command():
             "readonly": True,
         }
     )
-    with patch("shutil.which", return_value="/usr/bin/vibe"), patch(
-        "subprocess.run", return_value=fake_proc
-    ) as mock_run:
+    with (
+        patch("shutil.which", return_value="/usr/bin/vibe"),
+        patch("subprocess.run", return_value=fake_proc) as mock_run,
+    ):
         resp = dispatch(payload)
 
     assert resp.status == ErrorCode.OK
@@ -247,11 +253,10 @@ def test_vibe_adapter_builds_readonly_command():
     assert "text" in called_cmd
 
 
-def test_codex_adapter_uses_ephemeral_and_readonly_sandbox():
-    def fake_run(cmd, **kwargs):
+def test_codex_adapter_uses_ephemeral_and_readonly_sandbox() -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> CompletedProcess[str]:
         out_idx = cmd.index("-o") + 1
-        with open(cmd[out_idx], "w", encoding="utf-8") as fh:
-            fh.write("Clean codex answer")
+        Path(cmd[out_idx]).write_text("Clean codex answer", encoding="utf-8")
         return CompletedProcess(args=cmd, returncode=0, stdout="verbose logs", stderr="")
 
     payload = json.dumps(
@@ -264,9 +269,10 @@ def test_codex_adapter_uses_ephemeral_and_readonly_sandbox():
             "readonly": True,
         }
     )
-    with patch("shutil.which", return_value="/usr/bin/codex"), patch(
-        "subprocess.run", side_effect=fake_run
-    ) as mock_run:
+    with (
+        patch("shutil.which", return_value="/usr/bin/codex"),
+        patch("subprocess.run", side_effect=fake_run) as mock_run,
+    ):
         resp = dispatch(payload)
 
     assert resp.status == ErrorCode.OK
@@ -278,7 +284,9 @@ def test_codex_adapter_uses_ephemeral_and_readonly_sandbox():
     assert "read-only" in called_cmd
 
 
-def _dbus_payload(tmp_path, command="gdbus", extra_args=None):
+def _dbus_payload(
+    tmp_path: Path, command: str = "gdbus", extra_args: list[str] | None = None
+) -> str:
     args = [
         "bus=org.kde.konsole",
         "path=/Sessions/2",
@@ -303,11 +311,11 @@ def _dbus_payload(tmp_path, command="gdbus", extra_args=None):
     )
 
 
-def test_dbus_adapter_registered():
+def test_dbus_adapter_registered() -> None:
     assert "dbus" in ADAPTER_REGISTRY
 
 
-def test_dbus_adapter_requires_bus_path_method(tmp_path):
+def test_dbus_adapter_requires_bus_path_method(tmp_path: Path) -> None:
     payload = json.dumps(
         {
             "peer": "agy_window",
@@ -319,16 +327,17 @@ def test_dbus_adapter_requires_bus_path_method(tmp_path):
     )
     resp = dispatch(payload)
     assert resp.status == ErrorCode.EXEC_ERROR
+    assert resp.error_message is not None
     assert "bus=" in resp.error_message
 
 
-def test_dbus_adapter_types_into_window_and_reads_reply_file(tmp_path):
+def test_dbus_adapter_types_into_window_and_reads_reply_file(tmp_path: Path) -> None:
     reply = tmp_path / "inbox" / "reply.md"
     reply.parent.mkdir()
     reply.write_text("previous reply", encoding="utf-8")
     paths = []
 
-    def fake_run(cmd, **kwargs):
+    def fake_run(cmd: list[str], **_kwargs: object) -> CompletedProcess[str]:
         dispatched_reply = next(
             directory / reply.name
             for directory in reply.parent.glob("reply-*")
@@ -342,9 +351,10 @@ def test_dbus_adapter_types_into_window_and_reads_reply_file(tmp_path):
         return CompletedProcess(args=cmd, returncode=0, stdout="(true,)\n", stderr="")
 
     payload = _dbus_payload(tmp_path, extra_args=["reply_file=inbox/reply.md"])
-    with patch("shutil.which", return_value="/usr/bin/gdbus"), patch(
-        "subprocess.run", side_effect=fake_run
-    ) as mock_run:
+    with (
+        patch("shutil.which", return_value="/usr/bin/gdbus"),
+        patch("subprocess.run", side_effect=fake_run) as mock_run,
+    ):
         resp = dispatch(payload)
         assert dispatch(payload).status == ErrorCode.OK
 
@@ -365,17 +375,18 @@ def test_dbus_adapter_types_into_window_and_reads_reply_file(tmp_path):
     assert "readonly=True" in typed
 
 
-def test_dbus_adapter_busctl_form_sends_raw_text(tmp_path):
+def test_dbus_adapter_busctl_form_sends_raw_text(tmp_path: Path) -> None:
     captured = {}
 
-    def fake_run(cmd, **kwargs):
+    def fake_run(cmd: list[str], **_kwargs: object) -> CompletedProcess[str]:
         captured["cmd"] = cmd
         return CompletedProcess(args=cmd, returncode=0, stdout="(true,)", stderr="")
 
     payload = json.loads(_dbus_payload(tmp_path, command="busctl"))
     payload["prompt"] = "Review the auth middleware\r\n\x1b[201~\x03Keep it staged"
-    with patch("shutil.which", return_value="/usr/bin/busctl"), patch(
-        "subprocess.run", side_effect=fake_run
+    with (
+        patch("shutil.which", return_value="/usr/bin/busctl"),
+        patch("subprocess.run", side_effect=fake_run),
     ):
         resp = dispatch(json.dumps(payload))
 
@@ -394,7 +405,7 @@ def test_dbus_adapter_busctl_form_sends_raw_text(tmp_path):
     assert all(ord(char) >= 32 for char in cmd[8])
 
 
-def test_dbus_adapter_rejects_konsole_execution_and_unapproved_paste(tmp_path):
+def test_dbus_adapter_rejects_konsole_execution_and_unapproved_paste(tmp_path: Path) -> None:
     for overrides in (
         ["method=org.kde.konsole.Session.runCommand"],
         ["allow_terminal_paste=false"],
@@ -406,16 +417,17 @@ def test_dbus_adapter_rejects_konsole_execution_and_unapproved_paste(tmp_path):
         run.assert_not_called()
 
 
-def test_dbus_adapter_rejects_external_reply_path(tmp_path):
+def test_dbus_adapter_rejects_external_reply_path(tmp_path: Path) -> None:
     payload = _dbus_payload(tmp_path, extra_args=["reply_file=../outside.md"])
     with patch("shutil.which", return_value="/usr/bin/gdbus"), patch("subprocess.run") as run:
         resp = dispatch(payload)
     assert resp.status == ErrorCode.EXEC_ERROR
+    assert resp.error_message is not None
     assert "relative file path" in resp.error_message
     run.assert_not_called()
 
 
-def test_dbus_adapter_maps_service_unknown_to_cli_not_found(tmp_path):
+def test_dbus_adapter_maps_service_unknown_to_cli_not_found(tmp_path: Path) -> None:
     fake_proc = CompletedProcess(
         args=["gdbus"],
         returncode=1,
@@ -424,29 +436,32 @@ def test_dbus_adapter_maps_service_unknown_to_cli_not_found(tmp_path):
         "The name org.kde.konsole was not provided by any .service files",
     )
     payload = _dbus_payload(tmp_path)
-    with patch("shutil.which", return_value="/usr/bin/gdbus"), patch(
-        "subprocess.run", return_value=fake_proc
+    with (
+        patch("shutil.which", return_value="/usr/bin/gdbus"),
+        patch("subprocess.run", return_value=fake_proc),
     ):
         resp = dispatch(payload)
     assert resp.status == ErrorCode.CLI_NOT_FOUND
 
 
-def test_dbus_adapter_missing_caller_binary_is_cli_not_found(tmp_path):
+def test_dbus_adapter_missing_caller_binary_is_cli_not_found(tmp_path: Path) -> None:
     payload = _dbus_payload(tmp_path, command="gdbus")
     with patch("shutil.which", return_value=None):
         resp = dispatch(payload)
     assert resp.status == ErrorCode.CLI_NOT_FOUND
 
 
-def test_dbus_adapter_reply_timeout(tmp_path):
+def test_dbus_adapter_reply_timeout(tmp_path: Path) -> None:
     payload = _dbus_payload(tmp_path, extra_args=["reply_file=inbox/r.md", "poll_secs=0.2"])
     payload = json.loads(payload)
     payload["timeout_secs"] = 1
     payload = json.dumps(payload)
     fake_proc = CompletedProcess(args=["gdbus"], returncode=0, stdout="(true,)", stderr="")
-    with patch("shutil.which", return_value="/usr/bin/gdbus"), patch(
-        "subprocess.run", return_value=fake_proc
+    with (
+        patch("shutil.which", return_value="/usr/bin/gdbus"),
+        patch("subprocess.run", return_value=fake_proc),
     ):
         resp = dispatch(payload)
     assert resp.status == ErrorCode.TIMEOUT
+    assert resp.error_message is not None
     assert "<<OCTO_DONE>>" in resp.error_message

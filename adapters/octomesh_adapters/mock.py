@@ -1,3 +1,5 @@
+"""Deterministic adapter for offline testing."""
+
 from __future__ import annotations
 
 from .base import AdapterRequest, AdapterResponse, BaseAdapter, ErrorCode
@@ -15,6 +17,7 @@ class MockAdapter(BaseAdapter):
     name = "mock"
 
     def execute(self, request: AdapterRequest) -> AdapterResponse:
+        """Return a simulated adapter result."""
         forced = request.env.get("MOCK_FORCE_ERROR", "").upper()
         is_primary = request.peer.endswith("primary")
 

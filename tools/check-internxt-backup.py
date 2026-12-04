@@ -6,12 +6,17 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+EXPECTED_CLOUD_FILE_COUNT = 12
 
-def wait_until(check, *, seconds=20):
+
+def wait_until(check: Callable[[], bool], *, seconds: float = 20) -> None:
+    """Wait for a loopback service or the expected exchange state."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if check():
@@ -20,7 +25,8 @@ def wait_until(check, *, seconds=20):
     raise AssertionError("Timed out waiting for the expected exchange state")
 
 
-def test_exchange(octo, root):
+def test_exchange(octo: Path, root: Path) -> None:  # noqa: PLR0915
+    """Exercise the complete exchange and recovery sequence in one fixture."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -29,8 +35,11 @@ def test_exchange(octo, root):
     config = root / "rclone.conf"
     env = {**os.environ, "RCLONE_CONFIG": str(config)}
 
-    def invoke(args, cwd=root, *, check=True):
-        return subprocess.run(
+    def invoke(
+        args: list[str], cwd: Path = root, *, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        # All commands use the synthetic loopback fixture.
+        return subprocess.run(  # noqa: S603
             args,
             cwd=cwd,
             env=env,
@@ -50,12 +59,12 @@ def test_exchange(octo, root):
     for host in ("pc", "vps"):
         cwd = root / host
         cwd.mkdir()
-        invoke([octo, "init"], cwd)
-        invoke([octo, "workspace", "init"], cwd)
+        invoke([str(octo), "init"], cwd)
+        invoke([str(octo), "workspace", "init"], cwd)
 
-    def args(host, remote="secure:OctoMesh"):
+    def args(host: str, remote: str = "secure:OctoMesh") -> list[str]:
         return [
-            octo,
+            str(octo),
             "workspace",
             "backup",
             "--remote",
@@ -89,12 +98,12 @@ def test_exchange(octo, root):
     (vps / "files" / "report.txt").write_bytes(b"VPS version")
 
     server_args = ["rclone", "serve", "webdav", str(raw), "--addr", f"127.0.0.1:{port}"]
-    with subprocess.Popen(
+    with subprocess.Popen(  # noqa: S603
         server_args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     ) as server:
         try:
 
-            def is_ready():
+            def is_ready() -> bool:
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.1):
                         return True
@@ -102,12 +111,7 @@ def test_exchange(octo, root):
                     return False
 
             wait_until(is_ready)
-            assert (
-                invoke(
-                    args("pc", "dav:unencrypted"), root / "pc", check=False
-                ).returncode
-                != 0
-            )
+            assert invoke(args("pc", "dav:unencrypted"), root / "pc", check=False).returncode != 0
             assert not (raw / "unencrypted").exists()
             invoke(args("pc"), root / "pc")
             invoke(args("vps"), root / "vps")
@@ -118,9 +122,7 @@ def test_exchange(octo, root):
                 b"PC version 1",
                 b"PC version 2",
             }
-            assert [p.read_bytes() for p in pc_inbox.rglob("report.txt")] == [
-                b"VPS version"
-            ]
+            assert [p.read_bytes() for p in pc_inbox.rglob("report.txt")] == [b"VPS version"]
             assert [p.read_bytes() for p in vps_inbox.rglob("offline.txt")] == [
                 b"staged before deletion"
             ]
@@ -131,8 +133,8 @@ def test_exchange(octo, root):
             assert not list(vps_inbox.rglob(".hidden"))
             assert (vps / "files" / "report.txt").read_bytes() == b"VPS version"
 
-            with subprocess.Popen(
-                args("pc") + ["--watch", "--interval-secs", "1"],
+            with subprocess.Popen(  # noqa: S603
+                [*args("pc"), "--watch", "--interval-secs", "1"],
                 cwd=root / "pc",
                 env=env,
                 stdout=subprocess.DEVNULL,
@@ -141,9 +143,9 @@ def test_exchange(octo, root):
                 try:
                     (pc / "files" / "automatic.txt").write_bytes(b"captured by watcher")
 
-                    def pulled_automatic_file():
+                    def pulled_automatic_file() -> bool:
                         invoke(args("vps"), root / "vps", check=False)
-                        return list(vps_inbox.rglob("automatic.txt"))
+                        return next(vps_inbox.rglob("automatic.txt"), None) is not None
 
                     wait_until(pulled_automatic_file)
                     assert (
@@ -162,11 +164,9 @@ def test_exchange(octo, root):
                 "--files-only",
             ]
             cloud_files = sorted(invoke(cloud_args).stdout.splitlines())
-            assert len(cloud_files) == 12
+            assert len(cloud_files) == EXPECTED_CLOUD_FILE_COUNT
             assert any(
-                path.startswith(
-                    "Repozytoria/spatial-cad/Maszyny/pc/Agenty/codex/Sesje/r01/"
-                )
+                path.startswith("Repozytoria/spatial-cad/Maszyny/pc/Agenty/codex/Sesje/r01/")
                 for path in cloud_files
             )
             for file in raw.rglob("*"):
@@ -182,9 +182,7 @@ def test_exchange(octo, root):
             payload = b"expected"
             local_retry.write_bytes(payload)
             sha256 = hashlib.sha256(payload).hexdigest()
-            record = json.dumps(
-                [["retry.txt"], sha256, len(payload)], separators=(",", ":")
-            )
+            record = json.dumps([["retry.txt"], sha256, len(payload)], separators=(",", ":"))
             revision_id = hashlib.sha256(record.encode()).hexdigest()
             remote_revision = (
                 "secure:OctoMesh/Projekty/p_123/Maszyny/pc/Agenty/codex/"
@@ -203,18 +201,10 @@ def test_exchange(octo, root):
             (pc / "files" / "independent.txt").write_bytes(b"still uploaded")
             retry = invoke(args("pc"), root / "pc", check=False)
             assert retry.returncode != 0 and "SHA-256" in retry.stderr
-            assert invoke(["rclone", "lsf", remote_revision]).stdout.splitlines() == [
-                "payload"
-            ]
-            assert (
-                invoke(["rclone", "cat", f"{remote_revision}/payload"]).stdout
-                == "corrupt!"
-            )
+            assert invoke(["rclone", "lsf", remote_revision]).stdout.splitlines() == ["payload"]
+            assert invoke(["rclone", "cat", f"{remote_revision}/payload"]).stdout == "corrupt!"
             invoke(args("vps"), root / "vps")
-            assert (
-                next(vps_inbox.rglob("independent.txt")).read_bytes()
-                == b"still uploaded"
-            )
+            assert next(vps_inbox.rglob("independent.txt")).read_bytes() == b"still uploaded"
 
             # Model recovery from a bad remote object, a committed empty file and a resume.
             invoke(["rclone", "deletefile", f"{remote_revision}/payload"])
@@ -228,14 +218,15 @@ def test_exchange(octo, root):
             server.wait(timeout=10)
 
 
-def main():
+def main() -> None:
+    """Run the acceptance test in a disposable directory."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--octo", type=Path, default=Path("target/debug/octo"))
     args = parser.parse_args()
     with TemporaryDirectory(prefix="octo-internxt-loopback-") as directory:
         test_exchange(args.octo.resolve(strict=True), Path(directory))
-    print(
-        "Encrypted loopback exchange, queue, conflicts, repository route and watch mode passed."
+    sys.stdout.write(
+        "Encrypted loopback exchange, queue, conflicts, repository route and watch mode passed.\n"
     )
 
 

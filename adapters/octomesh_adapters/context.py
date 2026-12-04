@@ -1,3 +1,5 @@
+"""Build delegation prompts with optional Git context."""
+
 from __future__ import annotations
 
 import json
@@ -15,7 +17,7 @@ def capture_git_context(working_dir: str, max_chars: int = MAX_DIFF_CHARS) -> st
 
     try:
         status_proc = subprocess.run(
-            ["git", "status", "--short"],
+            ["git", "status", "--short"],  # noqa: S607
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -26,7 +28,7 @@ def capture_git_context(working_dir: str, max_chars: int = MAX_DIFF_CHARS) -> st
             return ""
 
         diff_proc = subprocess.run(
-            ["git", "diff", "HEAD"],
+            ["git", "diff", "HEAD"],  # noqa: S607
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -54,7 +56,7 @@ def capture_git_context(working_dir: str, max_chars: int = MAX_DIFF_CHARS) -> st
     return "\n".join(sections)
 
 
-def build_augmented_prompt(
+def build_augmented_prompt(  # noqa: PLR0913
     prompt: str,
     *,
     caller: str,
@@ -65,6 +67,7 @@ def build_augmented_prompt(
     agent_peer: str | None = None,
     deny_paths: list[str] | None = None,
 ) -> str:
+    """Render the caller, permission, and workspace context for a delegation."""
     parts = [
         f"[Octomesh Delegation | caller={caller} | depth={depth} | readonly={readonly}]",
     ]
@@ -76,9 +79,9 @@ def build_augmented_prompt(
     if agent_peer:
         parts.append(
             f"You are Octomesh peer {agent_peer}. Work in {json.dumps(working_dir)}. "
-            "For delegation use mesh_ask if configured, or run \"$OCTOMESH_BIN\" ask. "
+            'For delegation use mesh_ask if configured, or run "$OCTOMESH_BIN" ask. '
             "Use your own peer identity and increment the depth when forwarding. "
-            "Use mesh_job_result or \"$OCTOMESH_BIN\" job result to collect an agent job."
+            'Use mesh_job_result or "$OCTOMESH_BIN" job result to collect an agent job.'
         )
     if deny_paths:
         parts.append(

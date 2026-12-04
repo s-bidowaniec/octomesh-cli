@@ -1,8 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set dotenv-load := false
 
-standard_python := "scripts tests/contract tools/check_docs.py tools/check_no_data.py adapters/run_adapter.py"
-
 default:
     @just --list
 
@@ -14,36 +12,35 @@ setup:
 hooks:
     uv run --locked pre-commit install
 
-# Stage A1 quality gate. Stage A2 tracks the switch to the managed recipe graph.
+# Keep the Stage A1 gate until the managed dependency audit is ready.
 check: conformance fmt-check lint typecheck test contract doctest docs data secrets build smoke
 
 python-check: python-fmt-check python-lint typecheck python-test
 
 fmt:
-    uv run --locked ruff format {{standard_python}}
+    uv run --locked ruff format .
     cargo fmt --all
 
 fmt-check: python-fmt-check
     cargo fmt --all -- --check
 
 python-fmt-check:
-    uv run --locked ruff format --check {{standard_python}}
+    uv run --locked ruff format --check .
 
 lint: python-lint
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
 python-lint:
-    uv --directory adapters run --locked ruff check .
-    uv run --locked ruff check {{standard_python}}
+    uv run --locked repo-standard task lint-python
 
 typecheck:
-    uv run --locked mypy {{standard_python}}
+    uv run --locked repo-standard task typecheck-python
 
 test: python-test
     cargo test --workspace --locked
 
 python-test:
-    uv --directory adapters run --locked pytest -v
+    uv run --locked pytest -v adapters/tests
 
 contract:
     uv run --locked pytest tests/contract -m "not live and not real"

@@ -1,3 +1,5 @@
+"""Subprocess adapter for the Vibe CLI."""
+
 from __future__ import annotations
 
 import os
@@ -14,6 +16,7 @@ class VibeAdapter(BaseAdapter):
     name = "vibe"
 
     def execute(self, request: AdapterRequest) -> AdapterResponse:
+        """Run Vibe and translate the result into an adapter response."""
         binary = request.command or "vibe"
         if shutil.which(binary) is None:
             return AdapterResponse(
@@ -30,9 +33,16 @@ class VibeAdapter(BaseAdapter):
         if request.is_agent:
             cmd.extend(["--trust", "--agent", "auto-approve", "--auto-approve"])
         elif request.readonly:
-            cmd.extend([
-                "--agent", "ask", "--enabled-tools", "read_file", "--enabled-tools", "grep",
-            ])
+            cmd.extend(
+                [
+                    "--agent",
+                    "ask",
+                    "--enabled-tools",
+                    "read_file",
+                    "--enabled-tools",
+                    "grep",
+                ]
+            )
         elif "--agent" not in args:
             cmd.extend(["--agent", "accept-edits"])
         if request.model:
@@ -41,7 +51,8 @@ class VibeAdapter(BaseAdapter):
 
         env = {**os.environ, **request.env}
         try:
-            proc = subprocess.run(
+            # The command is configured by the caller and executed as an argument list.
+            proc = subprocess.run(  # noqa: S603
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,

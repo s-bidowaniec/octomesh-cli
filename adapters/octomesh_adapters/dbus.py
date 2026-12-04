@@ -1,3 +1,5 @@
+"""Delegate to a terminal session over the local D-Bus session bus."""
+
 from __future__ import annotations
 
 import math
@@ -102,12 +104,33 @@ def _read_reply(path: Path) -> str | None:
     return None
 
 
+def _poll_interval(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("poll_secs must be a finite positive number")
+    return seconds
+
+
+def _wait_for_reply(path: Path, deadline: float, poll_secs: float) -> str | None:
+    while True:
+        reply = _read_reply(path)
+        if reply is not None:
+            return reply
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(max(0.2, poll_secs), remaining))
+
+
 class DbusWindowAdapter(BaseAdapter):
     """Pass a prompt to an existing session using the local D-Bus session bus."""
 
     name = "dbus"
 
-    def execute(self, request: AdapterRequest) -> AdapterResponse:
+    def execute(  # noqa: C901, PLR0911, PLR0912, PLR0915
+        self, request: AdapterRequest
+    ) -> AdapterResponse:
+        """Deliver the prompt and optionally wait for the requested reply."""
         cfg = _parse_kv(request.args)
         bus = cfg.get("bus", "")
         path = cfg.get("path", "")
@@ -140,9 +163,7 @@ class DbusWindowAdapter(BaseAdapter):
         reply_file = cfg.get("reply_file", "")
         reply_path = None
         try:
-            poll_secs = float(cfg.get("poll_secs", "2"))
-            if not math.isfinite(poll_secs) or poll_secs <= 0:
-                raise ValueError("poll_secs must be a finite positive number")
+            poll_secs = _poll_interval(cfg.get("poll_secs", "2"))
             if reply_file:
                 reply_path = _create_reply_path(request.working_dir, reply_file)
         except (ValueError, OSError, RuntimeError) as exc:
@@ -169,7 +190,7 @@ class DbusWindowAdapter(BaseAdapter):
                 status=ErrorCode.EXEC_ERROR, error_message="D-Bus strings cannot contain NUL"
             )
 
-        is_busctl = os.path.basename(binary).startswith("busctl")
+        is_busctl = Path(binary).name.startswith("busctl")
         if is_busctl:
             iface, _, member = method.rpartition(".")
             cmd = [
@@ -201,7 +222,8 @@ class DbusWindowAdapter(BaseAdapter):
         start = time.monotonic()
         deadline = start + request.timeout_secs
         try:
-            proc = subprocess.run(
+            # The command is configured by the caller and executed as an argument list.
+            proc = subprocess.run(  # noqa: S603
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,
@@ -256,20 +278,15 @@ class DbusWindowAdapter(BaseAdapter):
                 adapter=self.name,
             )
 
-        while True:
-            try:
-                output = _read_reply(reply_path)
-            except (ValueError, OSError) as exc:
-                return AdapterResponse(
-                    status=ErrorCode.EXEC_ERROR,
-                    error_message=f"D-Bus call succeeded but could not read its reply: {exc}",
-                )
-            if output is not None:
-                return AdapterResponse(status=ErrorCode.OK, output=output)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(max(0.2, poll_secs), remaining))
+        try:
+            reply = _wait_for_reply(reply_path, deadline, poll_secs)
+        except (ValueError, OSError) as exc:
+            return AdapterResponse(
+                status=ErrorCode.EXEC_ERROR,
+                error_message=f"D-Bus call succeeded but could not read its reply: {exc}",
+            )
+        if reply is not None:
+            return AdapterResponse(status=ErrorCode.OK, output=reply)
 
         return AdapterResponse(
             status=ErrorCode.TIMEOUT,
