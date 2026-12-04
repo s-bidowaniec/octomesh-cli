@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
-
 from octomesh_adapters.base import ErrorCode
 from octomesh_adapters.runner import dispatch
 
 
 @pytest.fixture
-def fake_cli(tmp_path):
+def fake_cli(tmp_path: Path) -> Path:
     executable = tmp_path / "fake_cli"
     executable.write_text(
         f"#!{sys.executable}\n"
@@ -37,8 +37,14 @@ def fake_cli(tmp_path):
         ("agy", ["--mode", "auto", "--dangerously-skip-permissions"], ["--sandbox", "plan"]),
     ],
 )
-def test_native_agent_and_readonly_override(tmp_path, fake_cli, adapter, agent_flags, safe_flags):
-    req = {
+def test_native_agent_and_readonly_override(
+    tmp_path: Path,
+    fake_cli: Path,
+    adapter: str,
+    agent_flags: list[str],
+    safe_flags: list[str],
+) -> None:
+    req: dict[str, object] = {
         "peer": adapter,
         "adapter": adapter,
         "command": str(fake_cli),

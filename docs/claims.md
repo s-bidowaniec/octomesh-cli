@@ -14,3 +14,4 @@ One line per active claim. Add yours in the first commit of your branch (or in t
 
 | Issue | Owner (person / agent session) | Status | Branch / worktree | Since |
 | --- | --- | --- | --- | --- |
+| [Stage A2a](../planning/acceptance-criteria.md) | Codex | in-review | `chore/standard-adoption-a2` | 2026-12-04 |

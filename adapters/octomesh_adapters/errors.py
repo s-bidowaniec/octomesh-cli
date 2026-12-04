@@ -1,4 +1,7 @@
+"""Classify native CLI failures from their output."""
+
 import re
+from http import HTTPStatus
 
 from .base import ErrorCode
 
@@ -34,22 +37,23 @@ _RATE_LIMITED = re.compile(
 )
 
 
-def classify_cli_error(stderr: str, stdout: str, *additional_output: str) -> ErrorCode:
+def classify_cli_error(stderr: str, stdout: str, *additional_output: str) -> ErrorCode:  # noqa: PLR0911
+    """Classify a failure in precedence order across all CLI output."""
     text = "\n".join((stderr, stdout, *additional_output)).lower()
     codes = {int(first or second) for first, second in _HTTP_STATUS.findall(text)}
     rate_limited = _RATE_LIMITED.search(text)
 
-    if 401 in codes:
+    if HTTPStatus.UNAUTHORIZED in codes:
         return ErrorCode.AUTH_ERROR
-    if 429 in codes or (403 in codes and rate_limited):
+    if HTTPStatus.TOO_MANY_REQUESTS in codes or (HTTPStatus.FORBIDDEN in codes and rate_limited):
         return ErrorCode.RATE_LIMITED
     if _AUTH.search(text):
         return ErrorCode.AUTH_ERROR
     if rate_limited:
         return ErrorCode.RATE_LIMITED
-    if 408 in codes:
+    if HTTPStatus.REQUEST_TIMEOUT in codes:
         return ErrorCode.TIMEOUT
-    if any(code >= 500 for code in codes) or _TRANSIENT.search(text):
+    if any(code >= HTTPStatus.INTERNAL_SERVER_ERROR for code in codes) or _TRANSIENT.search(text):
         return ErrorCode.TRANSIENT
     if _TIMEOUT.search(text):
         return ErrorCode.TIMEOUT

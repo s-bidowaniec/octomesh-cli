@@ -1,3 +1,5 @@
+"""Dispatch serialized requests to registered adapters."""
+
 from __future__ import annotations
 
 import json
@@ -23,6 +25,7 @@ ADAPTER_REGISTRY: dict[str, type[BaseAdapter]] = {
 
 
 def dispatch(raw_payload: str) -> AdapterResponse:
+    """Parse a JSON request and route it to the selected adapter."""
     start = time.monotonic()
     try:
         data = json.loads(raw_payload)
@@ -51,6 +54,7 @@ def dispatch(raw_payload: str) -> AdapterResponse:
 
 
 def main() -> None:
+    """Read one request from stdin and write the response to stdout."""
     raw = sys.stdin.read()
     resp = dispatch(raw)
     sys.stdout.write(json.dumps(resp.to_dict()) + "\n")

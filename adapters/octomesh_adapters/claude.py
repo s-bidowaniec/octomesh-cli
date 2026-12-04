@@ -1,3 +1,5 @@
+"""Subprocess adapter for Claude Code."""
+
 from __future__ import annotations
 
 import os
@@ -14,6 +16,7 @@ class ClaudeAdapter(BaseAdapter):
     name = "claude"
 
     def execute(self, request: AdapterRequest) -> AdapterResponse:
+        """Run Claude Code and translate the result into an adapter response."""
         binary = request.command or "claude"
         if shutil.which(binary) is None:
             return AdapterResponse(
@@ -27,10 +30,17 @@ class ClaudeAdapter(BaseAdapter):
         if request.is_agent:
             cmd.extend(["--permission-mode", "bypassPermissions"])
         elif request.readonly:
-            cmd.extend([
-                "--permission-mode", "plan", "--tools", "Read,Grep,Glob",
-                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-            ])
+            cmd.extend(
+                [
+                    "--permission-mode",
+                    "plan",
+                    "--tools",
+                    "Read,Grep,Glob",
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    '{"mcpServers":{}}',
+                ]
+            )
         elif not any(
             arg == "--permission-mode" or arg.startswith("--permission-mode=")
             for arg in request.native_args
@@ -42,7 +52,8 @@ class ClaudeAdapter(BaseAdapter):
 
         env = {**os.environ, **request.env}
         try:
-            proc = subprocess.run(
+            # The command is configured by the caller and executed as an argument list.
+            proc = subprocess.run(  # noqa: S603
                 cmd,
                 cwd=request.working_dir or None,
                 env=env,
