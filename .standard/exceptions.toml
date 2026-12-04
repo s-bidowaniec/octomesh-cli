@@ -1,0 +1,15 @@
+schema_version = "repo-standard-exceptions/1"
+
+[[exceptions]]
+id = "octomesh-stage-a1-ci"
+rules = ["STD-001.drift"]
+paths = [".github/workflows/ci.yml"]
+rationale = "Stage A1 retains the standalone adapter lint and test workflow while existing Python lint, typing and formatting debt and cargo-deny advisory database compatibility are addressed."
+adr = "docs/adr/0001-adopt-platform-contract.md"
+issue = "Stage A2 in planning/acceptance-criteria.md"
+owner = "s-bidowaniec"
+approval = "Requested in the Stage A1 adoption PR"
+start = 2026-12-04
+expiry = 2027-02-26
+compensating_check = "The quality gate requires the existing adapter and Rust checks, pinned Clippy, Python scaffold checks, package smoke, and gitleaks. The managed standard workflow runs conformance independently."
+removal_criteria = "Enable the managed quality workflow after the Stage A2 acceptance criteria pass."

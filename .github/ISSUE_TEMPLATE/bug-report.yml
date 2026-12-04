@@ -1,0 +1,35 @@
+name: "Bug report"
+description: "Report reproducible incorrect behavior."
+title: "[bug] "
+labels: ["type:bug", "status:needs-work"]
+body:
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: "Minimal reproduction"
+      description: "Exact command or call, with a small synthetic input. Never attach real or client data."
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "Actual result"
+      description: "Paste the JSON envelope (stdout) and the exit code. Relevant stderr log lines go below."
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "Expected result"
+      description: "Expected data or error code and exit code, and which contract or doc says so."
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: "Environment"
+      description: "Tool version (--version), OS, Python/Rust version."
+    validations:
+      required: true

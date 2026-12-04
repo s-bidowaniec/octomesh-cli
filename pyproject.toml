@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "octomesh-adapters"
+version = "0.1.0"
+description = "Peer-to-peer agent delegation, messaging, and failover."
+readme = "adapters/README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "jsonschema>=4.23,<5",
+    "mypy==1.18.2",
+    "pip-audit==2.9.0",
+    "pre-commit==4.3.0",
+    "pytest==9.0.3",
+    "repo-standard",
+    "ruff==0.14.6",
+    "types-pyyaml>=6",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.uv.sources]
+repo-standard = { git = "https://github.com/s-bidowaniec/agent-repo-template.git", rev = "3c9914e8c6aa5c3a170e29fa11c309d6944cf46a" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["adapters/octomesh_adapters"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/adapters/octomesh_adapters", "/adapters/README.md", "/LICENSE", "/pyproject.toml"]
+
+[tool.ruff]
+extend = ".standard/ruff.toml"
+target-version = "py311"
+src = ["adapters/octomesh_adapters", "tests", "adapters/tests", "tools"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["D", "S101", "PLR2004", "PLR0913"]
+"tests/**" = ["D", "S101", "PLR2004", "PLR0913"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+show_error_codes = true
+pretty = false
+files = ["adapters/octomesh_adapters", "adapters/run_adapter.py", "adapters/tests", "tests/contract", "tools", "scripts"]
+
+[tool.pytest.ini_options]
+testpaths = ["adapters/tests", "tests/contract"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+xfail_strict = true
+markers = [
+    "unit: isolated fast behavior",
+    "integration: offline collaboration of components",
+    "contract: public API or wire contract",
+    "slow: expensive synthetic test",
+    "live: needs an external service (opt-in)",
+    "real: needs real data (opt-in)",
+]

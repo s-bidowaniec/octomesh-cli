@@ -97,10 +97,12 @@ octomesh-cli/
 
 ---
 
+See the [documentation index](docs/index.md) and [contributor setup](docs/onboarding.md) for the repository quality checks.
+
 ## Quickstart
 
 ### Prerequisites
-- **Rust** (`cargo`, 1.75+)
+- **Rust** (`cargo`, toolchain 1.88.0 pinned via `rust-toolchain.toml`)
 - **Python** (`3.11+`) and [`uv`](https://docs.astral.sh/uv/)
 
 ### 1. Build & Initialize

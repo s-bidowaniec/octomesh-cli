@@ -9,3 +9,23 @@ adapters/.ruff_cache
 **/__pycache__/
 *.pyc
 .DS_Store
+
+# Repository quality and build outputs
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*
+secrets*
+/data/
+/out/
+/runs/
+*.log

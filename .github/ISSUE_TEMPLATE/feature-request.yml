@@ -1,0 +1,23 @@
+name: "Feature request"
+description: "Propose a capability; triage turns it into a work item."
+title: "[feature] "
+labels: ["type:feature", "status:needs-work"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Problem"
+      description: "Who needs what, and why the current behavior is not enough."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "Proposal"
+      description: "Interface sketch: command or tool name, inputs, data returned, error codes."
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Alternatives considered"

@@ -1,0 +1,46 @@
+# Toolchain pins of repo-standard v1. One place; repositories never choose their own versions.
+# Binary checksums and full action SHAs were resolved when this file was written
+# (see docs/standard-ownership.md for the update procedure).
+schema_version = "repo-standard-toolchain/1"
+
+[python]
+uv = "0.9.9"
+copier = "9.14.1"
+ruff = "0.14.6"
+mypy = "1.18.2"
+pytest = "9.0.3"
+pre-commit = "4.3.0"
+pip-audit = "2.9.0"
+
+[rust]
+channel = "1.88.0"
+msrv = "1.88"
+cargo-deny = "0.18.3"
+
+[binaries]
+just = "1.43.1"
+gitleaks = "8.21.2"
+
+[binaries.uv_sha256]
+linux_x64 = "9ec303873e00deed44d1b2b52b85ab7aa55d849588d7242298748390eaea07ef"
+linux_arm64 = "35cbad89f226a06cd8b295f946e7083e15cd6fa058e09c2e02bb388be39a8fe4"
+macos_x64 = "8a755971dbf0b394cb61607c3d21e81affd62a22cfd306351eb518be7a3f0a89"
+macos_arm64 = "737e1c2c4f97577aa7764141846e27de915eebb3b2a0f467451089a64824d2f7"
+windows_x64 = "b1c5d78c5cb6804e556e07eeafbcdea7378107c2bd5c342dea0cdc05a607d8e5"
+windows_arm64 = "517a34f4e609f1ae4920f3a31280427244927d713e0451e21ceb102eb59450d2"
+
+[binaries.gitleaks_sha256]
+linux_x64 = "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba"
+linux_arm64 = "654c935542c89f565aabe7bf7c6c500830f116c114f0aeb509d2460c1ac2e6da"
+
+[actions]
+"actions/checkout" = "11bd71901bbe5b1630ceea73d27597364c9af683"            # v4.2.2
+"dtolnay/rust-toolchain" = "5445741acf05630efa19e221cc588ebe0842b13d"      # 1.88.0
+"Swatinem/rust-cache" = "98c8021b550208e191a6a3145459bfc9fb29c4c0"         # v2.8.0
+"EmbarkStudios/cargo-deny-action" = "30f817c6f72275c6d54dc744fbca09ebc958599f"  # v2.0.12
+"actions/upload-artifact" = "ea165f8d65b6e75b540449e92b4886f43607fa02"     # v4.6.2
+"extractions/setup-just" = "e33e0265a09d6d736e2ee1e0eb685ef1de4669ff"      # v3.0.0
+
+[hooks]
+"pre-commit/pre-commit-hooks" = "cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b"  # v5.0.0
+"gitleaks/gitleaks" = "43fae355e6fe4d99d2a7b240a224b85e2903aeb4"            # v8.21.2
