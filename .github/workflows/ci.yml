@@ -5,35 +5,87 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: Rust Check & Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: "4"
+      RUSTFLAGS: -D warnings
+      RUSTDOCFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Run Rust unit & failover integration tests
-        run: cargo test --workspace
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@5445741acf05630efa19e221cc588ebe0842b13d # 1.88.0
+        with:
+          toolchain: 1.88.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --doc --locked
+      - run: cargo doc --workspace --no-deps --locked
 
   python:
     name: Python Lint & Adapter Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: "3.11"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          python-version: "3.11"
-      - name: Install adapter dev dependencies
-        working-directory: adapters
-        run: uv sync --dev
-      - name: Run Ruff linter
-        working-directory: adapters
-        run: uv run ruff check .
-      - name: Run Pytest suite
-        working-directory: adapters
-        run: uv run pytest -v
+          persist-credentials: false
+      - run: bash .standard/install-uv .standard/toolchain.toml
+      - run: uv sync --locked
+      - run: uv lock --check
+      - run: uvx --no-config --from rust-just==1.43.1 just python-check contract docs data
+      - run: uv run --locked repo-standard task build
+      - run: uv run --locked repo-standard task smoke
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned gitleaks
+        run: |
+          set -euo pipefail
+          archive="gitleaks_8.21.2_linux_x64.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/$archive"
+          echo "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba  $archive" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+      - run: ./gitleaks git . --redact --no-banner
+
+  quality:
+    name: quality / gate
+    if: always()
+    needs: [rust, python, gitleaks]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require each quality job to pass
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+          PYTHON_RESULT: ${{ needs.python.result }}
+          GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
+        run: |
+          for job in RUST_RESULT PYTHON_RESULT GITLEAKS_RESULT; do
+            result="${!job}"
+            if [[ "$result" != success ]]; then
+              echo "$job ended with ${result:-missing}" >&2
+              exit 1
+            fi
+          done

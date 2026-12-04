@@ -1,0 +1,46 @@
+name: "Work item"
+description: "Plan an implementation, research task or decision gate (ready for an agent or a human)."
+title: "[area] short imperative summary"
+labels: ["status:needs-work"]
+body:
+  - type: markdown
+    attributes:
+      value: "Fill every field. An item is **ready** only when it meets the [Definition of Ready](../../docs/definition-of-ready.md)."
+  - type: textarea
+    id: outcome
+    attributes:
+      label: "Outcome and scope"
+      description: "What changes for the user or caller? What is explicitly out of scope?"
+    validations:
+      required: true
+  - type: textarea
+    id: contracts
+    attributes:
+      label: "Contracts and dependencies"
+      description: "Affected CLI commands, MCP tools, schemas, error codes, ADRs. Start-before and accept-after dependencies."
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: "Acceptance criteria"
+      description: "Observable results, including refusals (error code + exit code) and limits."
+      placeholder: |
+        - [ ] `tool cmd --x` returns ok=true with data.y = ...
+        - [ ] missing input -> E_NO_DATA, exit 3
+    validations:
+      required: true
+  - type: textarea
+    id: tests
+    attributes:
+      label: "Tests and data"
+      description: "Test files or selectors to write first (RED), synthetic fixtures, commands to run. No real data."
+    validations:
+      required: true
+  - type: input
+    id: owner
+    attributes:
+      label: "Owner"
+      description: "Person or agent session that claims the item, or 'unclaimed'."
+    validations:
+      required: true

@@ -1,0 +1,24 @@
+# Label catalog. Apply with: python scripts/setup_labels.py --apply
+# One label per group on an active item, except area (one or more).
+- {name: "type:feature", color: "1D76DB", description: "Product or implementation change"}
+- {name: "type:bug", color: "D73A4A", description: "Reproducible incorrect behavior"}
+- {name: "type:research", color: "7057FF", description: "Prior art or evidence investigation"}
+- {name: "type:architecture", color: "5319E7", description: "Architecture decision or shared contract"}
+- {name: "type:chore", color: "C5DEF5", description: "Maintenance, tooling, dependencies"}
+- {name: "type:docs", color: "0075CA", description: "Documentation only"}
+- {name: "priority:p0", color: "B60205", description: "Foundation, major risk, or release gate"}
+- {name: "priority:p1", color: "D93F0B", description: "Planned scope"}
+- {name: "priority:p2", color: "FBCA04", description: "Deferrable work"}
+- {name: "status:needs-work", color: "FEF2C0", description: "Definition of Ready not met yet"}
+- {name: "status:ready", color: "0E8A16", description: "Definition of Ready confirmed"}
+- {name: "status:in-progress", color: "0052CC", description: "Claimed work under way"}
+- {name: "status:blocked", color: "B60205", description: "Waiting for a named condition and owner"}
+- {name: "status:review", color: "5319E7", description: "Pull request or evidence ready for review"}
+- {name: "area:cli", color: "D4C5F9", description: "CLI or MCP boundary"}
+- {name: "area:contract", color: "F9D0C4", description: "Platform contract, schemas, error codes"}
+- {name: "area:core", color: "C2E0C6", description: "Domain logic"}
+- {name: "area:io", color: "BFDADC", description: "File formats, import, export"}
+- {name: "area:platform", color: "EDEDED", description: "CI, packaging, runtime environment"}
+- {name: "area:docs", color: "D4C5F9", description: "Agent and contributor documentation"}
+- {name: "agent:claimable", color: "BFD4F2", description: "Small, well-specified, safe for an agent to pick up"}
+- {name: "breaking", color: "000000", description: "Breaks a public contract; needs an ADR and a major version"}

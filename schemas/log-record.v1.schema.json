@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:platform:schema:log-record:1",
+  "title": "Structured log record v1 (one JSON object per line on stderr)",
+  "type": "object",
+  "required": ["ts", "level", "logger", "event"],
+  "properties": {
+    "ts": { "type": "string", "description": "UTC RFC 3339 timestamp with milliseconds and a trailing Z." },
+    "level": { "enum": ["debug", "info", "warning", "error"] },
+    "logger": { "type": "string", "minLength": 1, "description": "Tool name, optionally dotted module path." },
+    "event": { "type": "string", "pattern": "^[a-z][a-z0-9_.]*$", "description": "Stable machine name of the event." },
+    "msg": { "type": "string", "description": "Optional human-readable text." },
+    "run_id": { "type": "string", "description": "Correlation id shared by all records of one invocation; propagated to child processes via <PREFIX>_RUN_ID." },
+    "error_code": { "type": "string", "pattern": "^E_[A-Z][A-Z0-9_]*$" },
+    "duration_ms": { "type": "integer", "minimum": 0 }
+  },
+  "additionalProperties": true
+}

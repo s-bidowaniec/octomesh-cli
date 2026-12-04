@@ -1,0 +1,20 @@
+name: standard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  standard:
+    uses: s-bidowaniec/agent-repo-template/.github/workflows/reusable-conformance.yml@3c9914e8c6aa5c3a170e29fa11c309d6944cf46a # v1.0.0rc17
+    with:
+      standard-sha: 3c9914e8c6aa5c3a170e29fa11c309d6944cf46a
+      standard-repo: s-bidowaniec/agent-repo-template

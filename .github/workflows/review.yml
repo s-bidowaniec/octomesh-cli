@@ -1,0 +1,23 @@
+name: review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  review:
+    uses: s-bidowaniec/agent-repo-template/.github/workflows/reusable-review.yml@3c9914e8c6aa5c3a170e29fa11c309d6944cf46a # v1.0.0rc17
+    with:
+      standard-sha: 3c9914e8c6aa5c3a170e29fa11c309d6944cf46a
+      review-policy: model-record
+    permissions:
+      contents: read
+      pull-requests: read

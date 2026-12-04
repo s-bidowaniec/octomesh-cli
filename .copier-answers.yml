@@ -1,0 +1,23 @@
+# Managed by Copier; do not edit by hand.
+_commit: v1.0.0rc17
+_src_path: https://github.com/s-bidowaniec/agent-repo-template.git
+adopt_existing: true
+capabilities:
+- mcp
+description: Peer-to-peer agent delegation, messaging, and failover.
+env_prefix: OCTOMESH
+forge: github
+license_profile: GPL-3.0-or-later
+mcp_prefix: mesh_
+owner: s-bidowaniec
+profile: mixed
+project_slug: octomesh-cli
+python_floor: '3.11'
+python_import: octomesh_adapters
+python_layout: python/src
+repo_owned_ci: true
+repo_owned_files: []
+review_policy: model-record
+standard_sha: 3c9914e8c6aa5c3a170e29fa11c309d6944cf46a
+standard_version: 1.0.0rc17
+visibility: public

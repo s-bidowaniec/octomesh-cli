@@ -1,0 +1,42 @@
+# Normalize text to LF, including PowerShell. Batch and CMD scripts use CRLF.
+# Managed by repo-standard/1.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=lf
+
+# Binary formats: never diff or normalize. Being binary is not permission to commit them.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.7z binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.so binary
+*.dll binary
+*.dylib binary
+*.sqlite binary
+*.sqlite3 binary
+*.gpkg binary
+*.h5 binary
+*.hdf5 binary
+*.las binary
+*.laz binary
+*.tif binary
+*.tiff binary
+*.dwg binary
+*.dxf -text
+
+# Lockfiles stay visible in diffs (do not add -diff).
+uv.lock linguist-generated=true
+Cargo.lock linguist-generated=true
+
+# Exact-byte external-format fixtures (register each path in .standard/fixtures.toml):
+# tests/fixtures/legacy/*.txt -text -diff

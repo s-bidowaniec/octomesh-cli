@@ -108,7 +108,7 @@ impl Remote {
         if !valid_remote || !folder.split('/').all(valid_component) {
             bail!("Remote must name an rclone crypt remote and a dedicated relative folder");
         }
-        if !is_label(project) || !project.strip_prefix("p_").is_some_and(|id| !id.is_empty()) {
+        if !is_label(project) || project.strip_prefix("p_").is_none_or(str::is_empty) {
             bail!("Project must be a stable identifier beginning with p_, e.g. p_123");
         }
         Ok(Self {

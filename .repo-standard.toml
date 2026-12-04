@@ -1,0 +1,20 @@
+schema_version = "repo-standard-config/1"
+standard_version = "1.0.0rc17"
+profile = "mixed"
+forge = "github"
+review_policy = "model-record"
+capabilities = ["mcp"]
+python_floor = "3.11"
+python_layout = "adapters/octomesh_adapters"
+contract = "platform-contract/1"
+visibility = "public"
+license_profile = "GPL-3.0-or-later"
+env_prefix = "OCTOMESH"
+mcp_prefix = "mesh_"
+agents_max_lines = 120
+
+[checks]
+required = []
+python_ratchet = false
+legacy_baseline = ".standard/baseline.json"
+exceptions = ".standard/exceptions.toml"

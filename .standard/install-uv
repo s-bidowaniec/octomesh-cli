@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Install uv from the repo-standard toolchain for subsequent steps of this job.
+set -euo pipefail
+
+toolchain=${1:?Pass the path to toolchain.toml}
+path_file=${FORGEJO_PATH:-${GITHUB_PATH:?Actions PATH file is required}}
+
+# Read the simple quoted scalar pins used by the toolchain.
+pin() {
+  awk -F '"' -v section="[$1]" -v key="$2" '
+    /^\[/ { active = ($0 == section) }
+    active && $1 ~ ("^" key "[[:space:]]*=[[:space:]]*$") { print $2 }
+  ' "$toolchain"
+}
+
+case "$(uname -m)" in
+  x86_64|amd64) arch=x86_64; pin_arch=x64 ;;
+  aarch64|arm64) arch=aarch64; pin_arch=arm64 ;;
+  *) echo "Unsupported uv architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+case "$(uname -s)" in
+  Linux) os=linux; target=unknown-linux-gnu; extension=tar.gz ;;
+  Darwin) os=macos; target=apple-darwin; extension=tar.gz ;;
+  MSYS*|MINGW*|CYGWIN*) os=windows; target=pc-windows-msvc; extension=zip ;;
+  *) echo "Unsupported uv platform: $(uname -s)" >&2; exit 1 ;;
+esac
+
+version="$(pin python uv)"
+sha256="$(pin binaries.uv_sha256 "${os}_${pin_arch}")"
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Missing or invalid uv pin for ${os}_${pin_arch} in $toolchain" >&2
+  exit 1
+fi
+
+temp_dir=${RUNNER_TEMP:?Runner temp directory is required}
+if [[ "$os" == windows ]]; then
+  temp_dir="$(cygpath -u "$temp_dir")"
+  path_file="$(cygpath -u "$path_file")"
+fi
+install_dir="$(mktemp -d "$temp_dir/uv.XXXXXXXX")"
+archive="uv-$arch-$target.$extension"
+curl --fail --silent --show-error --location --retry 3 \
+  "https://github.com/astral-sh/uv/releases/download/$version/$archive" \
+  --output "$install_dir/$archive"
+
+# Jobs on macOS use the system shasum. Git Bash and Linux provide sha256sum.
+if [[ "$os" == macos ]]; then
+  printf '%s  %s\n' "$sha256" "$install_dir/$archive" | shasum -a 256 -c -
+else
+  printf '%s  %s\n' "$sha256" "$install_dir/$archive" | sha256sum -c -
+fi
+
+if [[ "$os" == windows ]]; then
+  unzip -q "$install_dir/$archive" -d "$install_dir"
+  bin_dir="$(cygpath -w "$install_dir")"
+  "$install_dir/uv.exe" --version
+else
+  tar -xzf "$install_dir/$archive" -C "$install_dir" --strip-components=1
+  bin_dir="$install_dir"
+  "$install_dir/uv" --version
+fi
+printf '%s\n' "$bin_dir" >> "$path_file"

@@ -119,6 +119,7 @@ agent_timeout_secs = 35
             .env("TEST_SCOPE_LOG", self.root.path().join("scope.log"))
             .env_remove("OCTOMESH_DB")
             .env_remove("OCTOMESH_CONFIG")
+            .env_remove("OCTOMESH_DEFAULT_CALLER")
             .env_remove("OCTOMESH_DEPTH")
             .env_remove("OCTOMESH_READONLY")
             .env_remove("OCTOMESH_CALLER_CHAIN");

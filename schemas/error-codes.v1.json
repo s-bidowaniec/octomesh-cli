@@ -1,0 +1,29 @@
+{
+  "$comment": "Shared error-code catalog v1. Repositories extend it with error-codes.local.json. Test Python and Rust enums against the merged catalog.",
+  "schema_version": "error-codes/1",
+  "exit_codes": {
+    "0": "Success.",
+    "1": "Reserved: the process could not write an envelope (crash before the boundary). Consumers treat it as E_EXECUTION.",
+    "2": "Invalid input, arguments, configuration or output target.",
+    "3": "Missing data or a state that requires a fresh run.",
+    "4": "Refused by a quality gate or policy.",
+    "5": "Execution failure, resource limit or unavailable dependency.",
+    "130": "Interrupted (SIGINT). No envelope is guaranteed."
+  },
+  "codes": {
+    "E_PARAM": { "exit": 2, "retryable": false, "meaning": "Bad, missing, repeated or unknown argument or value." },
+    "E_SCHEMA": { "exit": 2, "retryable": false, "meaning": "Input does not parse or does not match its schema, encoding or version." },
+    "E_CONFIG": { "exit": 2, "retryable": false, "meaning": "Configuration file or environment variable is missing or invalid." },
+    "E_OUTPUT_EXISTS": { "exit": 2, "retryable": false, "meaning": "The output target already exists and overwriting was not requested." },
+    "E_PATH_TRAVERSAL": { "exit": 2, "retryable": false, "meaning": "A path escapes the allowed root." },
+    "E_NO_DATA": { "exit": 3, "retryable": false, "meaning": "Requested input or object does not exist." },
+    "E_STALE": { "exit": 3, "retryable": false, "meaning": "The referenced state is outdated; re-read and run again." },
+    "E_CONFLICT": { "exit": 3, "retryable": false, "meaning": "Concurrent modification, duplicate operation id or lock held by another owner." },
+    "E_QA_FAIL": { "exit": 4, "retryable": false, "meaning": "Output failed independent validation; nothing was published." },
+    "E_POLICY": { "exit": 4, "retryable": false, "meaning": "Refused by an explicit policy (data policy, permissions, safety rule)." },
+    "E_EXECUTION": { "exit": 5, "retryable": false, "meaning": "Unexpected failure inside the tool." },
+    "E_RESOURCE_LIMIT": { "exit": 5, "retryable": false, "meaning": "A configured time, memory, size or count limit was reached." },
+    "E_TIMEOUT": { "exit": 5, "retryable": true, "meaning": "An external call did not finish in time." },
+    "E_DEPENDENCY": { "exit": 5, "retryable": true, "meaning": "An external program, service or remote is unavailable or returned an unexpected result." }
+  }
+}
