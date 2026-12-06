@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -12,12 +12,23 @@ use tempfile::TempDir;
 
 const OCTO: &str = env!("CARGO_BIN_EXE_octo");
 const FAKE_ADAPTER: &str = r#"
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys, time
 
 req = json.load(sys.stdin)
 directory = pathlib.Path(req["working_dir"])
+if req["prompt"] == "gate":
+    (directory / "gate.started").write_text(req["peer"])
+    deadline = time.monotonic() + 20
+    while not (directory / "gate.release").exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("test gate did not open")
+        time.sleep(0.02)
 data = {key: req[key] for key in ("peer", "prompt", "depth", "caller", "mode")}
 data["caller_chain"] = os.environ["OCTOMESH_CALLER_CHAIN"]
+data["caller_chain_json"] = json.loads(os.environ["OCTOMESH_CALLER_CHAIN_JSON"])["chain"]
+if req["peer"] == os.environ.get("TEST_FAIL_PEER"):
+    print(json.dumps({"status": "AUTH_ERROR", "output": "", "error_message": "down"}))
+    sys.exit(0)
 data["default_caller"] = os.environ["OCTOMESH_DEFAULT_CALLER"]
 if req["prompt"] == "recurse":
     nested = subprocess.run(
@@ -33,22 +44,31 @@ print(json.dumps({"status": "OK", "output": json.dumps(data)}))
 struct TestMesh {
     root: TempDir,
     work: PathBuf,
+    caller: String,
 }
 
 impl TestMesh {
     fn new(top_level: &str) -> Self {
+        Self::with_caller(top_level, "primary")
+    }
+
+    /// A mesh whose first peer is named `caller`, with a second peer `backup`
+    /// and a role `coder` listing both.
+    fn with_caller(top_level: &str, caller: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let work = root.path().join("job-work");
         fs::create_dir(&work).unwrap();
+        let quoted = serde_json::to_string(caller).unwrap();
         let config = format!(
             r#"max_depth = 2
 agent_timeout_secs = 30
+default_cooldown_secs = 300
 {top_level}
 adapter_runner = ["python3", "-c", '''{FAKE_ADAPTER}''']
 
 [roles]
-coder = ["primary", "backup"]
-[peers.primary]
+coder = [{quoted}, "backup"]
+[peers.{quoted}]
 adapter = "mock"
 timeout_secs = 10
 [peers.backup]
@@ -57,15 +77,21 @@ timeout_secs = 10
 "#
         );
         fs::write(root.path().join("octomesh.toml"), config).unwrap();
-        Self { root, work }
+        Self {
+            root,
+            work,
+            caller: caller.to_owned(),
+        }
     }
 
-    /// An `octo` call made from inside a session of the `primary` peer.
+    /// An `octo` call made from inside a session of the caller's peer.
     fn command(&self) -> Command {
         let mut cmd = Command::new(OCTO);
         cmd.current_dir(self.root.path())
             .env("TEST_OCTO", OCTO)
-            .env("OCTOMESH_DEFAULT_CALLER", "primary")
+            .env("OCTOMESH_DEFAULT_CALLER", &self.caller)
+            .env_remove("TEST_FAIL_PEER")
+            .env_remove("OCTOMESH_CALLER_CHAIN_JSON")
             .env_remove("OCTOMESH_DB")
             .env_remove("OCTOMESH_CONFIG")
             .env_remove("OCTOMESH_DEPTH")
@@ -94,8 +120,12 @@ timeout_secs = 10
         }
     }
 
-    fn jobs_root(&self) -> &Path {
-        self.root.path()
+    fn job_count(&self) -> usize {
+        fs::read_dir(self.root.path().join(".octomesh/state.db.jobs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .count()
     }
 }
 
@@ -141,24 +171,115 @@ fn self_agent_job_runs_and_child_chain_blocks_recursion() {
         "{stderr}"
     );
     assert_eq!(nested["stdout"], "");
-    let jobs = fs::read_dir(mesh.jobs_root().join(".octomesh/state.db.jobs"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .count();
-    assert_eq!(jobs, 1, "the refused nested call must not create a job");
+    assert_eq!(
+        mesh.job_count(),
+        1,
+        "the refused nested call must not create a job"
+    );
+}
+
+/// Peer names that the comma-joined legacy chain cannot carry exactly.
+#[test]
+fn quoted_peer_names_keep_their_recursion_guard() {
+    for caller in ["primary,worker", " primary "] {
+        let mesh = TestMesh::with_caller("", caller);
+        let id = submitted_job(mesh.ask_agent(caller, "recurse"));
+        let (routed, output) = succeeded(&mesh, &id);
+        assert_eq!(routed["resolved_peer"], caller, "{routed}");
+        assert_eq!(output["caller_chain_json"], serde_json::json!([caller]));
+        let nested = &output["nested"];
+        assert_ne!(nested["code"], 0, "{caller:?}: {nested}");
+        let stderr = nested["stderr"].as_str().unwrap();
+        assert!(
+            stderr.contains(&format!(
+                "peer '{caller}' is already in the delegation chain"
+            )),
+            "{caller:?}: {stderr}"
+        );
+        assert_eq!(nested["stdout"], "");
+        assert_eq!(mesh.job_count(), 1, "{caller:?}: nested job was created");
+    }
 }
 
 #[test]
-fn role_target_can_be_served_by_the_caller_in_agent_mode() {
+fn default_config_keeps_role_routing_away_from_the_caller() {
     let mesh = TestMesh::new("");
     let id = submitted_job(mesh.ask_agent("coder", "work"));
     let (routed, output) = succeeded(&mesh, &id);
+    assert_eq!(routed["resolved_peer"], "backup", "{routed}");
+    assert_eq!(routed["attempts"][0]["peer"], "primary");
+    assert_eq!(output["caller_chain"], "primary,backup");
+
+    // With the other peer down, the role fails instead of reaching the caller.
+    let id = submitted_job(
+        mesh.command()
+            .env("TEST_FAIL_PEER", "backup")
+            .args(["ask", "coder", "work", "--mode", "agent", "--working-dir"])
+            .arg(&mesh.work)
+            .output()
+            .unwrap(),
+    );
+    let result = mesh.result(&id);
+    assert_eq!(result["status"]["state"], "failed", "{result}");
+}
+
+#[test]
+fn allowed_self_role_prefers_other_peers_and_falls_back_to_the_caller() {
+    let mesh = TestMesh::new("allow_self_agent = true");
+    let id = submitted_job(mesh.ask_agent("coder", "work"));
+    let (routed, _) = succeeded(&mesh, &id);
+    assert_eq!(routed["resolved_peer"], "backup", "{routed}");
+    assert_eq!(routed["attempts"].as_array().unwrap().len(), 1, "{routed}");
+
+    // Once the other peer is down, the caller serves the role.
+    let id = submitted_job(
+        mesh.command()
+            .env("TEST_FAIL_PEER", "backup")
+            .args(["ask", "coder", "work", "--mode", "agent", "--working-dir"])
+            .arg(&mesh.work)
+            .output()
+            .unwrap(),
+    );
+    let (routed, output) = succeeded(&mesh, &id);
     assert_eq!(routed["resolved_peer"], "primary", "{routed}");
+    assert_eq!(routed["attempts"][0]["peer"], "backup", "{routed}");
     assert_eq!(output["caller_chain"], "primary");
-    let attempts = routed["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 1, "{routed}");
-    assert_eq!(attempts[0]["status"], "OK");
+
+    // While it cools down, the caller is the only eligible peer left.
+    let id = submitted_job(mesh.ask_agent("coder", "work"));
+    let (routed, _) = succeeded(&mesh, &id);
+    assert_eq!(routed["resolved_peer"], "primary", "{routed}");
+}
+
+/// The caller's own one-slot peer is busy and listed first in the role. A role
+/// job must reach the idle backup at once instead of queueing behind the caller
+/// until `queue_timeout_secs` expires.
+#[test]
+fn busy_caller_first_role_uses_the_idle_backup() {
+    for policy in ["", "allow_self_agent = true", "allow_self_agent = false"] {
+        let mesh = TestMesh::new(&format!("queue_timeout_secs = 1\n{policy}"));
+        let mut gate = mesh.command();
+        gate.args(["ask", "primary", "gate", "--mode", "agent"]);
+        // A strict config refuses the direct self-call, so another caller holds
+        // the slot there.
+        if policy.ends_with("false") {
+            gate.env("OCTOMESH_DEFAULT_CALLER", "human");
+        }
+        let held = submitted_job(gate.arg("--working-dir").arg(&mesh.work).output().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mesh.work.join("gate.started").exists() {
+            assert!(Instant::now() < deadline, "{policy:?}: gate never started");
+            sleep(Duration::from_millis(20));
+        }
+
+        let id = submitted_job(mesh.ask_agent("coder", "work"));
+        let (routed, _) = succeeded(&mesh, &id);
+        assert_eq!(routed["resolved_peer"], "backup", "{policy:?}: {routed}");
+
+        fs::write(mesh.work.join("gate.release"), "").unwrap();
+        let (routed, _) = succeeded(&mesh, &held);
+        assert_eq!(routed["resolved_peer"], "primary", "{policy:?}: {routed}");
+    }
 }
 
 #[test]

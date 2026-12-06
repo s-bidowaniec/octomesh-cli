@@ -16,10 +16,15 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
 
 - Agent-mode jobs may target a peer with the caller's own name (for example
   `octo ask claude --mode agent` from a Claude session) instead of failing with
-  "cannot invoke itself". New config key `allow_self_agent` (default `true`);
-  set it to `false` for the previous behaviour. Quick mode still refuses
-  self-calls, and the caller chain and `max_depth` still bound recursion. A
-  peer already in the caller chain now fails with the distinct error
+  "cannot invoke itself". New optional config key `allow_self_agent`. Unset,
+  role targets keep skipping the caller as before; `true` lets a role fall
+  back to the caller after every other eligible peer; `false` restores the
+  previous refusal. Quick mode still refuses self-calls, and the caller chain
+  and `max_depth` still bound recursion. A peer already in the caller chain
+  now fails with the distinct error
   "Anti-loop violation: peer '<name>' is already in the delegation chain".
+- Child processes also receive `OCTOMESH_CALLER_CHAIN_JSON`, a lossless form
+  of the caller chain. Peer names containing commas or surrounding spaces no
+  longer lose their recursion guard in nested callbacks.
 - Update bundled SQLite to address RUSTSEC-2026-0459 and replace the yanked
   `pin-project-lite` version in the lockfile.

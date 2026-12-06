@@ -113,6 +113,52 @@ pub struct RouteResult {
     pub attempts: Vec<PeerAttempt>,
 }
 
+/// Legacy comma-separated caller chain. Lossy for peer names that contain a
+/// comma or leading/trailing whitespace; kept for existing sessions and tools.
+pub const CALLER_CHAIN_ENV: &str = "OCTOMESH_CALLER_CHAIN";
+/// Lossless caller chain, encoded as `{"v":1,"chain":["peer", ...]}`.
+pub const CALLER_CHAIN_JSON_ENV: &str = "OCTOMESH_CALLER_CHAIN_JSON";
+
+/// Encode `chain` for [`CALLER_CHAIN_JSON_ENV`].
+pub fn encode_caller_chain_json(chain: &[String]) -> String {
+    serde_json::json!({ "v": 1, "chain": chain }).to_string()
+}
+
+/// Decode the caller chain from the values of [`CALLER_CHAIN_JSON_ENV`] and
+/// [`CALLER_CHAIN_ENV`].
+///
+/// The lossless value wins while it is valid and the legacy value is absent or
+/// is exactly its comma join, so it cannot go stale after someone overrides
+/// only the legacy variable. Otherwise the legacy value is split on commas.
+pub fn decode_caller_chain(json: Option<&str>, legacy: Option<&str>) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Encoded {
+        v: u32,
+        chain: Vec<String>,
+    }
+    let lossless = json
+        .and_then(|raw| serde_json::from_str::<Encoded>(raw).ok())
+        .filter(|encoded| encoded.v == 1)
+        .map(|encoded| {
+            encoded
+                .chain
+                .into_iter()
+                .filter(|peer| !peer.is_empty())
+                .collect::<Vec<_>>()
+        });
+    match (lossless, legacy) {
+        (Some(chain), None) => chain,
+        (Some(chain), Some(raw)) if raw == chain.join(",") => chain,
+        (_, Some(raw)) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|peer| !peer.is_empty())
+            .map(String::from)
+            .collect(),
+        (None, None) => Vec::new(),
+    }
+}
+
 pub struct MeshRouter {
     config: MeshConfig,
     board: Blackboard,
@@ -203,16 +249,27 @@ impl MeshRouter {
         &self.board
     }
 
-    /// Whether `peer` counts as the caller invoking itself under the self-call policy.
+    /// Whether routing `req` to `peer` is a refused self-invocation.
     ///
     /// Quick mode runs in the caller's own session, so it always refuses a
-    /// same-named peer. A detached agent-mode job runs in a new process; it is
-    /// allowed when `allow_self_agent` is set, and recursion stays bounded by the
-    /// caller chain (`ancestors`) and `max_depth`.
+    /// same-named peer. A detached agent-mode job runs in a new process. It may
+    /// name the caller's peer directly unless `allow_self_agent = false`. A role
+    /// target reaches the caller only with `allow_self_agent = true`, and then
+    /// only as the last candidate (see [`Self::candidates`]). Recursion stays
+    /// bounded by the caller chain (`ancestors`) and `max_depth`.
     fn is_self(&self, req: &RouteRequest, peer: &str) -> bool {
-        !req.caller.is_empty()
-            && peer == req.caller
-            && !(req.effective_mode() == RequestMode::Agent && self.config.allow_self_agent)
+        if req.caller.is_empty() || peer != req.caller {
+            return false;
+        }
+        if req.effective_mode() != RequestMode::Agent {
+            return true;
+        }
+        let direct = peer == req.target && !self.config.roles.contains_key(&req.target);
+        if direct {
+            self.config.allow_self_agent == Some(false)
+        } else {
+            self.config.allow_self_agent != Some(true)
+        }
     }
 
     /// The `OCTOMESH_CALLER_CHAIN` a child spawned on `peer` for `req` inherits.
@@ -247,9 +304,17 @@ impl MeshRouter {
             });
         }
 
-        self.config
+        let mut candidates = self
+            .config
             .resolve_candidates(&req.target)
-            .ok_or_else(|| MeshError::UnknownTarget(req.target.clone()))
+            .ok_or_else(|| MeshError::UnknownTarget(req.target.clone()))?;
+        // When a role may fall back to the caller, try every other peer first.
+        if candidates.len() > 1 && !req.caller.is_empty() && !self.is_self(req, &req.caller) {
+            let (others, own): (Vec<_>, Vec<_>) =
+                candidates.into_iter().partition(|peer| peer != &req.caller);
+            candidates = others.into_iter().chain(own).collect();
+        }
+        Ok(candidates)
     }
 
     pub fn validate_request(&self, req: &RouteRequest) -> Result<PathBuf, MeshError> {
@@ -433,7 +498,11 @@ impl MeshRouter {
                 u8::from(req.readonly).to_string(),
             );
             let chain = self.child_chain(&req, &peer_name);
-            env.insert("OCTOMESH_CALLER_CHAIN".to_string(), chain.join(","));
+            env.insert(CALLER_CHAIN_ENV.to_string(), chain.join(","));
+            env.insert(
+                CALLER_CHAIN_JSON_ENV.to_string(),
+                encode_caller_chain_json(&chain),
+            );
 
             let adapter_req = AdapterRequest {
                 peer: peer_name.clone(),
@@ -900,7 +969,7 @@ adapter = "mock"
     #[test]
     fn allow_self_agent_false_restores_old_behaviour() {
         let router = mesh("allow_self_agent = false", 0, &[]);
-        assert!(!router.config().allow_self_agent);
+        assert_eq!(router.config().allow_self_agent, Some(false));
         let err = router
             .validate_request(&request("primary", RequestMode::Agent))
             .unwrap_err();
@@ -910,22 +979,78 @@ adapter = "mock"
         router.validate_request(&role).unwrap();
         assert_eq!(router.candidates(&role).unwrap(), ["primary", "backup"]);
         assert!(router.is_self(&role, "primary"));
+        let nested = mesh("allow_self_agent = false", 1, &["backup"]);
+        assert!(nested.validate_request(&role).is_err());
     }
 
     #[test]
-    fn allow_self_agent_defaults_to_true() {
-        assert!(mesh("", 0, &[]).config().allow_self_agent);
-    }
-
-    #[test]
-    fn role_target_keeps_caller_as_agent_candidate() {
+    fn unset_allow_self_agent_keeps_role_routing_unchanged() {
         let router = mesh("", 0, &[]);
+        assert_eq!(router.config().allow_self_agent, None);
+        // A direct agent-mode self-call is allowed ...
+        assert!(!router.is_self(&request("primary", RequestMode::Agent), "primary"));
+        // ... but a role keeps its order and still skips the caller.
+        let role = request("coder", RequestMode::Agent);
+        router.validate_request(&role).unwrap();
+        assert_eq!(router.candidates(&role).unwrap(), ["primary", "backup"]);
+        assert!(router.is_self(&role, "primary"));
+        // With the only other peer in the chain, the role has no eligible peer.
+        let nested = mesh("", 1, &["backup"]);
+        let err = nested.validate_request(&role).unwrap_err();
+        assert!(matches!(err, MeshError::InvalidRequest(_)), "{err:?}");
+    }
+
+    #[test]
+    fn allowed_self_role_orders_caller_last() {
+        let router = mesh("allow_self_agent = true", 0, &[]);
         let role = request("coder", RequestMode::Agent);
         router.validate_request(&role).unwrap();
         assert!(!router.is_self(&role, "primary"));
-        // With the other peer already in the chain, the caller alone stays eligible.
-        let nested = mesh("", 1, &["backup"]);
+        assert_eq!(router.candidates(&role).unwrap(), ["backup", "primary"]);
+        // Quick mode still never routes a role to the caller and keeps its order.
+        let quick = request("coder", RequestMode::Quick);
+        assert_eq!(router.candidates(&quick).unwrap(), ["primary", "backup"]);
+        assert!(router.is_self(&quick, "primary"));
+        // With the other peer in the chain, the caller is the fallback.
+        let nested = mesh("allow_self_agent = true", 1, &["backup"]);
         nested.validate_request(&role).unwrap();
+    }
+
+    #[test]
+    fn role_named_like_the_caller_is_not_a_direct_self_call() {
+        let mut router = mesh("", 0, &[]);
+        router
+            .config
+            .roles
+            .insert("primary".into(), vec!["primary".into(), "backup".into()]);
+        let err = router
+            .validate_request(&request("primary", RequestMode::Agent))
+            .unwrap_err();
+        assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn caller_chain_round_trips_names_with_commas_and_spaces() {
+        let chain = vec!["primary,worker".to_owned(), " primary ".to_owned()];
+        let json = encode_caller_chain_json(&chain);
+        let legacy = chain.join(",");
+        assert_eq!(decode_caller_chain(Some(&json), Some(&legacy)), chain);
+        assert_eq!(decode_caller_chain(Some(&json), None), chain);
+        // The legacy value alone stays lossy, as before.
+        assert_eq!(
+            decode_caller_chain(None, Some(&legacy)),
+            ["primary", "worker", "primary"]
+        );
+        // A legacy override that disagrees with the JSON value wins.
+        assert_eq!(decode_caller_chain(Some(&json), Some("human")), ["human"]);
+        // Unknown versions and malformed JSON fall back to the legacy value.
+        let v2 = r#"{"v":2,"chain":["x"]}"#;
+        assert_eq!(decode_caller_chain(Some(v2), Some("a, b")), ["a", "b"]);
+        assert_eq!(
+            decode_caller_chain(Some("nope"), None),
+            Vec::<String>::new()
+        );
+        assert_eq!(decode_caller_chain(None, None), Vec::<String>::new());
     }
 
     #[test]

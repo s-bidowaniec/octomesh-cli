@@ -122,7 +122,8 @@ agent_timeout_secs = 35
             .env_remove("OCTOMESH_DEFAULT_CALLER")
             .env_remove("OCTOMESH_DEPTH")
             .env_remove("OCTOMESH_READONLY")
-            .env_remove("OCTOMESH_CALLER_CHAIN");
+            .env_remove("OCTOMESH_CALLER_CHAIN")
+            .env_remove("OCTOMESH_CALLER_CHAIN_JSON");
         cmd
     }
 

@@ -222,16 +222,14 @@ fn env_router_context() -> (u32, Vec<String>) {
         .map(|d| d.saturating_add(1))
         .unwrap_or(0);
 
-    let ancestors = std::env::var("OCTOMESH_CALLER_CHAIN")
-        .ok()
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let ancestors = octo_core::router::decode_caller_chain(
+        std::env::var(octo_core::router::CALLER_CHAIN_JSON_ENV)
+            .ok()
+            .as_deref(),
+        std::env::var(octo_core::router::CALLER_CHAIN_ENV)
+            .ok()
+            .as_deref(),
+    );
 
     (min_depth, ancestors)
 }

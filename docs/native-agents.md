@@ -77,6 +77,21 @@ deadline. Drain old workers and restart long-lived MCP servers before
 switching binaries so all processes sharing the DB use the same lease
 tables. Back up the DB before upgrading. Restore that backup for a rollback.
 
+Self-delegation does not change role routing on upgrade. Take a role that
+lists the caller's own peer first, with one slot that the caller's session
+already holds:
+
+```toml
+[roles]
+coder = ["claude", "codex"]
+```
+
+`octo ask coder --mode agent` from a Claude session still goes straight to
+`codex`, whether `allow_self_agent` is unset, `true`, or `false`. Unset and
+`false` skip the caller for roles. `true` moves it to the end of the role,
+so it serves the job only when `codex` is on cooldown, failed, or already
+in the caller chain. See the anti-loop rules below.
+
 ## Routing and filesystem access
 
 - Agent mode skips D-Bus peers. HTTP 5xx responses (including 504 Gateway
@@ -92,16 +107,32 @@ tables. Back up the DB before upgrading. Restore that backup for a rollback.
   the inherited environment when launching the MCP server or CLI. The
   router propagates the config, state DB, current peer, ancestors, and
   depth even when the child agent uses a different working directory.
-  The last entry in `OCTOMESH_CALLER_CHAIN` overrides both CLI `--caller`
+  The last entry in the caller chain overrides both CLI `--caller`
   and MCP `caller` when the chain has entries.
   The vendor's native MCP settings and project trust still apply.
-- Anti-loop rules: a peer in `OCTOMESH_CALLER_CHAIN` is never invoked
+- The router passes the caller chain twice. `OCTOMESH_CALLER_CHAIN_JSON`
+  holds `{"v":1,"chain":[...]}` and keeps peer names exactly, including
+  commas and surrounding spaces. `OCTOMESH_CALLER_CHAIN` keeps the older
+  comma-separated form for existing sessions and scripts. A callback reads
+  the JSON value unless `OCTOMESH_CALLER_CHAIN` is set to something other
+  than its comma join, in which case the comma-separated value wins.
+- Anti-loop rules: a peer in the caller chain is never invoked
   again ("already in the delegation chain"), and the depth never exceeds
   `max_depth`. Quick mode refuses a target with the caller's own name.
-  Agent mode accepts it while `allow_self_agent = true` (the default),
-  because the job runs as a separate process; the child's chain then
-  contains that name, so a self-delegated job cannot delegate to itself
-  again. Set `allow_self_agent = false` to refuse agent-mode self-calls too.
+  `allow_self_agent` controls agent mode:
+  - Unset (the default): a job may name the caller's own peer directly,
+    because it runs as a separate process. The child's chain then contains
+    that name, so a self-delegated job cannot delegate to itself again.
+    Role targets keep skipping the caller exactly as before, so an upgrade
+    does not change which peer serves a role.
+  - `true`: as unset, and a role may also fall back to the caller. The
+    caller moves to the end of the role, so every other eligible peer is
+    tried first. The caller serves the role only when the other peers are
+    on cooldown, failed, in the caller chain, or D-Bus peers. A healthy
+    but full peer earlier in the role still queues the job, unless
+    `failover_when_busy = true` lets it move on.
+  - `false`: agent mode refuses the caller's own peer as well, directly
+    and through roles.
 - `deny_paths` contains absolute paths. OctoMesh rejects a working
   directory inside a denied path, resolving symlinks before the check.
   It adds the same paths to the prompt as hard rules. Native agent
