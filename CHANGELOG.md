@@ -23,8 +23,11 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   and `max_depth` still bound recursion. A peer already in the caller chain
   now fails with the distinct error
   "Anti-loop violation: peer '<name>' is already in the delegation chain".
+  An empty caller names `[peers.""]` when the config defines it, so these
+  rules also apply to it, and quick mode refuses `octo ask "" --caller ""`.
 - Child processes also receive `OCTOMESH_CALLER_CHAIN_JSON`, a lossless form
-  of the caller chain. Peer names containing commas or surrounding spaces no
-  longer lose their recursion guard in nested callbacks.
+  of the caller chain. Peer names containing commas or surrounding spaces,
+  and the empty peer name, no longer lose their recursion guard in nested
+  callbacks.
 - Update bundled SQLite to address RUSTSEC-2026-0459 and replace the yanked
   `pin-project-lite` version in the lockfile.

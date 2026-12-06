@@ -136,16 +136,11 @@ pub fn decode_caller_chain(json: Option<&str>, legacy: Option<&str>) -> Vec<Stri
         v: u32,
         chain: Vec<String>,
     }
+    // Keep every element, including the empty name that `[peers.""]` allows.
     let lossless = json
         .and_then(|raw| serde_json::from_str::<Encoded>(raw).ok())
         .filter(|encoded| encoded.v == 1)
-        .map(|encoded| {
-            encoded
-                .chain
-                .into_iter()
-                .filter(|peer| !peer.is_empty())
-                .collect::<Vec<_>>()
-        });
+        .map(|encoded| encoded.chain);
     match (lossless, legacy) {
         (Some(chain), None) => chain,
         (Some(chain), Some(raw)) if raw == chain.join(",") => chain,
@@ -249,6 +244,15 @@ impl MeshRouter {
         &self.board
     }
 
+    /// The peer identity of `req.caller`, if it has one.
+    ///
+    /// An empty caller is anonymous unless the config defines `[peers.""]`, in
+    /// which case it names that peer like any other caller does.
+    fn caller_identity<'r>(&self, req: &'r RouteRequest) -> Option<&'r str> {
+        (!req.caller.is_empty() || self.config.peers.contains_key(&req.caller))
+            .then_some(req.caller.as_str())
+    }
+
     /// Whether routing `req` to `peer` is a refused self-invocation.
     ///
     /// Quick mode runs in the caller's own session, so it always refuses a
@@ -258,7 +262,7 @@ impl MeshRouter {
     /// only as the last candidate (see [`Self::candidates`]). Recursion stays
     /// bounded by the caller chain (`ancestors`) and `max_depth`.
     fn is_self(&self, req: &RouteRequest, peer: &str) -> bool {
-        if req.caller.is_empty() || peer != req.caller {
+        if self.caller_identity(req) != Some(peer) {
             return false;
         }
         if req.effective_mode() != RequestMode::Agent {
@@ -275,8 +279,10 @@ impl MeshRouter {
     /// The `OCTOMESH_CALLER_CHAIN` a child spawned on `peer` for `req` inherits.
     fn child_chain(&self, req: &RouteRequest, peer: &str) -> Vec<String> {
         let mut chain = self.ancestors.clone();
-        if !req.caller.is_empty() && !chain.iter().any(|c| c == &req.caller) {
-            chain.push(req.caller.clone());
+        if let Some(caller) = self.caller_identity(req) {
+            if !chain.iter().any(|c| c == caller) {
+                chain.push(caller.to_owned());
+            }
         }
         if !chain.iter().any(|c| c == peer) {
             chain.push(peer.to_owned());
@@ -309,7 +315,10 @@ impl MeshRouter {
             .resolve_candidates(&req.target)
             .ok_or_else(|| MeshError::UnknownTarget(req.target.clone()))?;
         // When a role may fall back to the caller, try every other peer first.
-        if candidates.len() > 1 && !req.caller.is_empty() && !self.is_self(req, &req.caller) {
+        if candidates.len() > 1
+            && self.caller_identity(req).is_some()
+            && !self.is_self(req, &req.caller)
+        {
             let (others, own): (Vec<_>, Vec<_>) =
                 candidates.into_iter().partition(|peer| peer != &req.caller);
             candidates = others.into_iter().chain(own).collect();
@@ -1029,6 +1038,59 @@ adapter = "mock"
         assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
     }
 
+    /// An empty caller names `[peers.""]` when that peer exists, at submit
+    /// time (`validate_request`) and at worker time (`is_self`, `child_chain`).
+    #[test]
+    fn empty_caller_matches_the_empty_named_peer() {
+        let empty_peer = |policy: &str| {
+            let mut router = mesh(policy, 0, &[]);
+            router
+                .config
+                .peers
+                .insert(String::new(), router.config.peers["primary"].clone());
+            router
+                .config
+                .roles
+                .insert("solo".into(), vec![String::new()]);
+            router
+        };
+        let as_empty = |target: &str, mode| RouteRequest {
+            caller: String::new(),
+            ..request(target, mode)
+        };
+        let role = as_empty("solo", RequestMode::Agent);
+        for policy in ["", "allow_self_agent = false"] {
+            let router = empty_peer(policy);
+            assert!(router.is_self(&role, ""), "{policy:?}");
+            let err = router.validate_request(&role).unwrap_err();
+            assert!(
+                matches!(&err, MeshError::InvalidRequest(msg) if msg.contains("no eligible agent peer")),
+                "{policy:?}: {err:?}"
+            );
+            let quick = as_empty("", RequestMode::Quick);
+            let err = router.validate_request(&quick).unwrap_err();
+            assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
+        }
+        // The direct agent-mode call follows the same policy as a named caller.
+        let direct = as_empty("", RequestMode::Agent);
+        empty_peer("").validate_request(&direct).unwrap();
+        let err = empty_peer("allow_self_agent = false")
+            .validate_request(&direct)
+            .unwrap_err();
+        assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
+        // Opted-in self-delegation lets the role fall back to the caller.
+        let router = empty_peer("allow_self_agent = true");
+        router.validate_request(&role).unwrap();
+        assert_eq!(router.child_chain(&role, ""), [""]);
+
+        // Without `[peers.""]` an empty caller stays anonymous.
+        let router = mesh("", 0, &[]);
+        let role = as_empty("coder", RequestMode::Agent);
+        router.validate_request(&role).unwrap();
+        assert!(!router.is_self(&role, "primary"));
+        assert_eq!(router.child_chain(&role, "primary"), ["primary"]);
+    }
+
     #[test]
     fn caller_chain_round_trips_names_with_commas_and_spaces() {
         let chain = vec!["primary,worker".to_owned(), " primary ".to_owned()];
@@ -1051,6 +1113,21 @@ adapter = "mock"
             Vec::<String>::new()
         );
         assert_eq!(decode_caller_chain(None, None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn caller_chain_keeps_the_empty_peer_name() {
+        // `[peers.""]` is a valid peer, so the lossless form must keep it.
+        let chain = vec!["human".to_owned(), String::new()];
+        let json = encode_caller_chain_json(&chain);
+        let legacy = chain.join(",");
+        assert_eq!(decode_caller_chain(Some(&json), Some(&legacy)), chain);
+        assert_eq!(decode_caller_chain(Some(&json), None), chain);
+        let only_empty = vec![String::new()];
+        let json = encode_caller_chain_json(&only_empty);
+        assert_eq!(decode_caller_chain(Some(&json), Some("")), only_empty);
+        // The legacy value alone still drops it, as before.
+        assert_eq!(decode_caller_chain(None, Some(&legacy)), ["human"]);
     }
 
     #[test]

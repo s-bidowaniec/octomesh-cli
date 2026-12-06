@@ -107,13 +107,14 @@ in the caller chain. See the anti-loop rules below.
   the inherited environment when launching the MCP server or CLI. The
   router propagates the config, state DB, current peer, ancestors, and
   depth even when the child agent uses a different working directory.
-  The last entry in the caller chain overrides both CLI `--caller`
-  and MCP `caller` when the chain has entries.
+  The last entry in the effective caller chain (see below) overrides both
+  CLI `--caller` and MCP `caller` when the chain has entries.
   The vendor's native MCP settings and project trust still apply.
 - The router passes the caller chain twice. `OCTOMESH_CALLER_CHAIN_JSON`
-  holds `{"v":1,"chain":[...]}` and keeps peer names exactly, including
-  commas and surrounding spaces. `OCTOMESH_CALLER_CHAIN` keeps the older
-  comma-separated form for existing sessions and scripts. A callback reads
+  holds `{"v":1,"chain":[...]}` and keeps every peer name exactly,
+  including commas, surrounding spaces and the empty name.
+  `OCTOMESH_CALLER_CHAIN` keeps the older comma-separated form for
+  existing sessions and scripts. A callback reads
   the JSON value unless `OCTOMESH_CALLER_CHAIN` is set to something other
   than its comma join, in which case the comma-separated value wins.
 - Anti-loop rules: a peer in the caller chain is never invoked
@@ -133,6 +134,10 @@ in the caller chain. See the anti-loop rules below.
     `failover_when_busy = true` lets it move on.
   - `false`: agent mode refuses the caller's own peer as well, directly
     and through roles.
+
+  An empty caller (`--caller ""`) is anonymous unless the config defines
+  `[peers.""]`. Then it names that peer, and the rules above apply to it
+  like to any other caller, when the job is submitted and when it runs.
 - `deny_paths` contains absolute paths. OctoMesh rejects a working
   directory inside a denied path, resolving symlinks before the check.
   It adds the same paths to the prompt as hard rules. Native agent

@@ -52,8 +52,8 @@ impl TestMesh {
         Self::with_caller(top_level, "primary")
     }
 
-    /// A mesh whose first peer is named `caller`, with a second peer `backup`
-    /// and a role `coder` listing both.
+    /// A mesh whose first peer is named `caller`, with a second peer `backup`,
+    /// a role `coder` listing both and a role `solo` listing only `caller`.
     fn with_caller(top_level: &str, caller: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let work = root.path().join("job-work");
@@ -68,6 +68,7 @@ adapter_runner = ["python3", "-c", '''{FAKE_ADAPTER}''']
 
 [roles]
 coder = [{quoted}, "backup"]
+solo = [{quoted}]
 [peers.{quoted}]
 adapter = "mock"
 timeout_secs = 10
@@ -121,9 +122,10 @@ timeout_secs = 10
     }
 
     fn job_count(&self) -> usize {
-        fs::read_dir(self.root.path().join(".octomesh/state.db.jobs"))
-            .unwrap()
-            .filter_map(Result::ok)
+        let Ok(jobs) = fs::read_dir(self.root.path().join(".octomesh/state.db.jobs")) else {
+            return 0;
+        };
+        jobs.filter_map(Result::ok)
             .filter(|entry| entry.path().is_dir())
             .count()
     }
@@ -198,6 +200,74 @@ fn quoted_peer_names_keep_their_recursion_guard() {
         );
         assert_eq!(nested["stdout"], "");
         assert_eq!(mesh.job_count(), 1, "{caller:?}: nested job was created");
+    }
+}
+
+/// `[peers.""]` is a valid peer. A role job started on it must hand the empty
+/// name to the child, so the child's callback to that peer is refused at once
+/// instead of queueing a second job behind the first.
+#[test]
+fn role_job_on_the_empty_peer_name_keeps_its_recursion_guard() {
+    let mesh = TestMesh::with_caller("", "");
+    let id = submitted_job(
+        mesh.command()
+            .env("OCTOMESH_DEFAULT_CALLER", "human")
+            .args([
+                "ask",
+                "coder",
+                "recurse",
+                "--mode",
+                "agent",
+                "--working-dir",
+            ])
+            .arg(&mesh.work)
+            .output()
+            .unwrap(),
+    );
+    let (routed, output) = succeeded(&mesh, &id);
+    assert_eq!(routed["resolved_peer"], "", "{routed}");
+    assert_eq!(
+        output["caller_chain_json"],
+        serde_json::json!(["human", ""])
+    );
+    let nested = &output["nested"];
+    assert_ne!(nested["code"], 0, "{nested}");
+    let stderr = nested["stderr"].as_str().unwrap();
+    assert!(
+        stderr.contains("peer '' is already in the delegation chain"),
+        "{stderr}"
+    );
+    assert_eq!(nested["stdout"], "");
+    assert_eq!(mesh.job_count(), 1, "the refused nested call created a job");
+}
+
+/// `--caller ""` names `[peers.""]`. A role that resolves only to that peer is
+/// refused before any job exists, unless self-delegation is opted in.
+#[test]
+fn empty_caller_is_refused_by_a_role_of_only_the_empty_peer() {
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let mesh = TestMesh::with_caller(policy, "");
+        let output = mesh
+            .command()
+            .args(["ask", "solo", "check", "--caller", "", "--mode", "agent"])
+            .arg("--working-dir")
+            .arg(&mesh.work)
+            .output()
+            .unwrap();
+        if policy.ends_with("true") {
+            let id = submitted_job(output);
+            let (routed, _) = succeeded(&mesh, &id);
+            assert_eq!(routed["resolved_peer"], "", "{routed}");
+            assert_eq!(mesh.job_count(), 1);
+            continue;
+        }
+        assert!(!output.status.success(), "{policy:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("no eligible agent peer in target"),
+            "{policy:?}: {stderr}"
+        );
+        assert_eq!(mesh.job_count(), 0, "{policy:?}: a job was created");
     }
 }
 

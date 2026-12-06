@@ -67,7 +67,9 @@ enum Commands {
         prompt: String,
 
         /// Identity of calling agent (defaults to $OCTOMESH_DEFAULT_CALLER or 'human-cli').
-        /// The last entry in $OCTOMESH_CALLER_CHAIN takes precedence when present.
+        /// The last entry in the effective caller chain takes precedence when present
+        /// ($OCTOMESH_CALLER_CHAIN_JSON, or $OCTOMESH_CALLER_CHAIN when that is set
+        /// to something other than the JSON chain's comma join).
         #[arg(long)]
         caller: Option<String>,
 
@@ -788,7 +790,7 @@ async fn handle_mcp_request(
                             "properties": {
                                 "target": { "type": "string", "description": "Configured peer name (including D-Bus window peers) or role ('coder', 'reviewer', 'fast', 'demo')" },
                                 "prompt": { "type": "string", "description": "Task instructions or review request" },
-                                "caller": { "type": "string", "description": "Your own peer/agent identifier to prevent self-invocation loops. The last entry in OCTOMESH_CALLER_CHAIN takes precedence when present." },
+                                "caller": { "type": "string", "description": "Your own peer/agent identifier to prevent self-invocation loops. The last entry in the effective caller chain takes precedence when present: OCTOMESH_CALLER_CHAIN_JSON, or OCTOMESH_CALLER_CHAIN when that is set to something other than the JSON chain's comma join." },
                                 "depth": { "type": "integer", "default": 1, "description": "Current delegation hop depth (increment by 1 when forwarding)" },
                                 "include_diff": { "type": "boolean", "default": false, "description": "Include git status and truncated git diff in context" },
                                 "readonly": { "type": "boolean", "default": false, "description": "Force quick read-only mode" },
