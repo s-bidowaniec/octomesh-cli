@@ -45,5 +45,17 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   limit lowered while a claim waited for the lock is honoured.
 - A job whose queue entry for an earlier peer survived a failed withdrawal
   gets a fresh ticket on the next peer instead of overtaking its waiters.
+- The live capacity follows a retargeted config symlink and a file replaced
+  with the same size and modification time; it compares file content.
+- A queued claim never grants a lease after its queue deadline, also when it
+  waited for this process's DB connection or the capacity read was slow. A
+  claim without a queue entry no longer waits for the lock past its budget.
+- `octo reset` clears timeout strikes and peer health in one transaction.
+- Timeout strikes recorded before another health update (for example a
+  success or reset by an older binary on a shared DB) are discarded.
+- `mesh_status` returns `last_error` as `null`; it held another job's
+  adapter output.
+- `octomesh.toml.example` sets `queue_timeout_secs = 1800`, matching the new
+  default.
 - Update bundled SQLite to address RUSTSEC-2026-0459 and replace the yanked
   `pin-project-lite` version in the lockfile.

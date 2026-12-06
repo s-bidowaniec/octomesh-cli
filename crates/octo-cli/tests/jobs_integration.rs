@@ -945,6 +945,101 @@ fn cooldown_skip_does_not_disclose_another_jobs_error() {
     assert!(!result.to_string().contains("seeded-marker"), "{result}");
     let log = fs::read_to_string(mesh.logs(&job).join("events.jsonl")).unwrap();
     assert!(!log.contains("seeded-marker"), "{log}");
+
+    // Shared MCP status keeps the key but never returns the stored error.
+    let mut mcp = Mcp::start(&mesh);
+    let response = mcp.call("mesh_status", json!({}));
+    assert!(!mcp_text(&response).contains("seeded-marker"), "{response}");
+    let status = mcp_json(&response);
+    let primary = &status["peers"][1];
+    assert_eq!(primary["peer_name"], "primary");
+    assert_eq!(primary["health"], "rate_limited");
+    assert!(primary["cooldown_until"].is_string(), "{primary}");
+    assert!(primary.as_object().unwrap().contains_key("last_error"));
+    assert!(primary["last_error"].is_null(), "{primary}");
+}
+
+#[test]
+fn lowering_max_concurrent_through_a_symlink_holds_queued_jobs() {
+    let mesh = TestMesh::new();
+    let link = mesh.root.path().join("octomesh.toml");
+    let base = fs::read_to_string(&link).unwrap();
+    let configs = mesh.root.path().join("configs");
+    fs::create_dir(&configs).unwrap();
+    for cap in [1, 2] {
+        let config = base.replace(
+            "[peers.primary]\n",
+            &format!("[peers.primary]\nmax_concurrent = {cap}\n"),
+        );
+        fs::write(configs.join(format!("cap{cap}.toml")), config).unwrap();
+    }
+    fs::remove_file(&link).unwrap();
+    symlink(configs.join("cap2.toml"), &link).unwrap();
+
+    let gates = ["gate-low-1", "gate-low-2", "gate-low-3"];
+    let first = mesh.ask("primary", gates[0]);
+    mesh.gate_pids(gates[0]);
+    let second = mesh.ask("primary", gates[1]);
+    mesh.gate_pids(gates[1]);
+    let third = mesh.ask("primary", gates[2]);
+    mesh.queued(&third);
+
+    // Retarget the link atomically; the old target is left unchanged.
+    let staged = mesh.root.path().join("staged-link");
+    symlink(configs.join("cap1.toml"), &staged).unwrap();
+    fs::rename(&staged, &link).unwrap();
+    mesh.release(gates[0]);
+    mesh.result(&first, "succeeded");
+    // One slot is still occupied, so the lowered limit of 1 is full.
+    sleep(Duration::from_millis(2500));
+    assert!(!mesh.work.join(format!("{}.pid", gates[2])).exists());
+    assert_eq!(mesh.job("status", &third)["state"], "queued");
+    let line = status_line(&mesh, "primary");
+    assert!(line.contains("slots=1/1 queued=1"), "{line}");
+
+    mesh.release(gates[1]);
+    mesh.result(&second, "succeeded");
+    mesh.gate_pids(gates[2]);
+    mesh.release(gates[2]);
+    mesh.result(&third, "succeeded");
+}
+
+#[test]
+fn repeated_agent_timeouts_cool_down_peer_for_its_configured_time() {
+    let mesh = TestMesh::new();
+    set_config(&mesh, "agent_timeout_secs = 40", "agent_timeout_secs = 1");
+    mesh.configure("", "max_concurrent = 3\ncooldown_secs = 120");
+    let hung: Vec<_> = (0..3).map(|_| mesh.ask("primary", "hang")).collect();
+    for id in &hung {
+        let result = mesh.result(id, "failed");
+        assert!(
+            result["outcome"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("Timeout"),
+            "{result}"
+        );
+    }
+    // The third consecutive timeout starts the configured cooldown; it is
+    // bounded by cooldown_secs and not extended.
+    let line = status_line(&mesh, "primary");
+    assert!(line.contains("health=rate_limited"), "{line}");
+    let until = line
+        .split("cooldown=until ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no cooldown in {line}"));
+    let until = chrono::DateTime::parse_from_rfc3339(until).unwrap();
+    let remaining = (until.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+    assert!((100..=120).contains(&remaining), "{line}");
+    // A role request skips the hanging peer while it cools down.
+    let next = mesh.ask("coder", "after-timeouts");
+    let result = mesh.result(&next, "succeeded");
+    assert_eq!(result["outcome"]["result"]["resolved_peer"], "backup");
+    assert_eq!(
+        result["outcome"]["result"]["attempts"][0]["skipped_cooldown"],
+        true
+    );
 }
 
 #[test]

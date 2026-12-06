@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -257,7 +257,8 @@ pub struct MeshRouter {
 /// Capacities re-read from the config file while the router runs.
 #[derive(Default)]
 struct LiveCaps {
-    stamp: Option<(Option<SystemTime>, u64)>,
+    /// Config file content the capacities were parsed from.
+    content: Option<Vec<u8>>,
     caps: HashMap<String, u32>,
     warned: bool,
 }
@@ -327,9 +328,12 @@ impl MeshRouter {
 
     /// Current `max_concurrent` for `peer`.
     ///
-    /// The value is re-read from the config file whenever its modification
-    /// time or size changes, so raising a limit admits queued jobs at once.
-    /// If the file cannot be read or parsed, the last good value is kept.
+    /// The config file is read on every call through its configured path,
+    /// so a retargeted symlink or a replaced file is seen even when the size
+    /// and modification time match. It is parsed again only when its content
+    /// changes. Raising a limit admits queued jobs at once; lowering it stops
+    /// further admissions. If the file cannot be read or parsed, the last
+    /// good value is kept.
     pub fn capacity(&self, peer: &str) -> u32 {
         let fallback = self.config.max_concurrent_for_peer(peer);
         let Some(path) = &self.config.source_path else {
@@ -338,13 +342,13 @@ impl MeshRouter {
         let Ok(mut live) = self.live.lock() else {
             return fallback;
         };
-        match std::fs::metadata(path) {
-            Ok(meta) => {
-                let stamp = (meta.modified().ok(), meta.len());
-                if live.stamp != Some(stamp) {
-                    live.stamp = Some(stamp);
-                    match MeshConfig::load_from_path(path) {
-                        Ok(fresh) => {
+        match std::fs::read(path) {
+            Ok(content) => {
+                if live.content.as_deref() != Some(content.as_slice()) {
+                    let parsed = std::str::from_utf8(&content).ok().map(MeshConfig::parse);
+                    live.content = Some(content);
+                    match parsed {
+                        Some(Ok(fresh)) => {
                             live.caps = fresh
                                 .peers
                                 .keys()
@@ -353,17 +357,17 @@ impl MeshRouter {
                             live.warned = false;
                         }
                         // Parse errors can quote the config, so they are not logged.
-                        Err(_) if !live.warned => {
+                        _ if !live.warned => {
                             live.warned = true;
                             warn!("Could not reload config for max_concurrent; keeping last value");
                         }
-                        Err(_) => {}
+                        _ => {}
                     }
                 }
             }
             Err(err) if !live.warned => {
                 live.warned = true;
-                warn!(kind = ?err.kind(), "Could not stat config for max_concurrent; keeping last value");
+                warn!(kind = ?err.kind(), "Could not read config for max_concurrent; keeping last value");
             }
             Err(_) => {}
         }
@@ -499,8 +503,7 @@ impl MeshRouter {
         let wait = self.board.peer_wait(peer, run.job_id, deadline);
         // The stored deadline is wall-clock time shared with other processes;
         // this process measures its own wait on the monotonic clock.
-        let budget = deadline - chrono::Utc::now().timestamp_millis();
-        let give_up = Instant::now() + Duration::from_millis(u64::try_from(budget).unwrap_or(0));
+        let give_up = wait.give_up();
         let mut queued = false;
         let mut delay = POLL_MIN;
         let mut last_rank = None;
@@ -519,7 +522,7 @@ impl MeshRouter {
                 &capacity,
                 lease_secs,
                 Some(&wait),
-                CLAIM_LOCK_WAIT.min(left),
+                CLAIM_LOCK_WAIT,
             );
             let mut cooldown_left = None;
             match claim {
@@ -577,7 +580,8 @@ impl MeshRouter {
     }
 
     /// A single claim without a queue entry. SQLite lock contention is
-    /// retried with short lock waits for at most `IMMEDIATE_CLAIM_BUDGET`.
+    /// retried with short lock waits for at most `IMMEDIATE_CLAIM_BUDGET`;
+    /// no lock wait extends past that budget.
     async fn claim_once<'a>(
         &'a self,
         peer: &'a str,
@@ -588,9 +592,10 @@ impl MeshRouter {
         let give_up = Instant::now() + IMMEDIATE_CLAIM_BUDGET;
         let mut delay = POLL_MIN;
         loop {
+            let lock_wait = CLAIM_LOCK_WAIT.min(give_up.saturating_duration_since(Instant::now()));
             match self
                 .board
-                .claim_peer_within(peer, &capacity, lease_secs, None, CLAIM_LOCK_WAIT)
+                .claim_peer_within(peer, &capacity, lease_secs, None, lock_wait)
             {
                 Err(err) if is_contention(&err) && Instant::now() < give_up => {
                     warn!(%peer, "State DB busy during claim; retrying");
@@ -1398,8 +1403,10 @@ mod tests {
         let result = router.admit("peer", 60, None, None, false).await;
         let elapsed = start.elapsed();
         assert!(matches!(result, Err(MeshError::Db(_))));
+        // No lock wait runs past the budget; previously the last claim could
+        // start with the full 250 ms wait after the budget was spent.
         assert!(
-            elapsed < IMMEDIATE_CLAIM_BUDGET + Duration::from_secs(1),
+            elapsed < IMMEDIATE_CLAIM_BUDGET + Duration::from_millis(200),
             "{elapsed:?}"
         );
         release.send(()).unwrap();
@@ -1430,6 +1437,88 @@ mod tests {
         assert_eq!(router.capacity("peer"), 4);
         write("max_concurrent = 2");
         assert_eq!(router.capacity("peer"), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn capped_config(cap: u32) -> String {
+        format!("adapter_runner = [\"true\"]\n[peers.peer]\nadapter = \"mock\"\nmax_concurrent = {cap}\n")
+    }
+
+    /// Lowering the capacity through a config swap must stop admissions while
+    /// a slot is still occupied.
+    fn assert_lowered_capacity_blocks_claims(router: &MeshRouter, lower: impl FnOnce()) {
+        let capacity = || router.capacity("peer");
+        let claim = || {
+            router
+                .board
+                .claim_peer_within("peer", &capacity, 60, None, CLAIM_LOCK_WAIT)
+                .unwrap()
+        };
+        let Admission::Granted(first) = claim() else {
+            panic!("expected first lease")
+        };
+        let Admission::Granted(second) = claim() else {
+            panic!("expected second lease")
+        };
+        lower();
+        assert_eq!(router.capacity("peer"), 1);
+        drop(first);
+        // One slot is still occupied, so the lowered limit of 1 is full.
+        assert!(matches!(
+            claim(),
+            Admission::Busy(BusyInfo {
+                slots_in_use: 1,
+                capacity: 1,
+                ..
+            })
+        ));
+        drop(second);
+        assert!(matches!(claim(), Admission::Granted(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_capacity_follows_a_retargeted_config_symlink() {
+        let dir = std::env::temp_dir().join(format!("octo-live-link-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("three.toml"), capped_config(3)).unwrap();
+        std::fs::write(dir.join("one.toml"), capped_config(1)).unwrap();
+        let link = dir.join("octomesh.toml");
+        std::os::unix::fs::symlink(dir.join("three.toml"), &link).unwrap();
+        let config = MeshConfig::load_from_path(&link).unwrap();
+        assert_eq!(config.source_path.as_deref(), Some(link.as_path()));
+        let router = MeshRouter::new(config, Blackboard::open_in_memory().unwrap(), ".");
+        assert_eq!(router.capacity("peer"), 3);
+        assert_lowered_capacity_blocks_claims(&router, || {
+            let staged = dir.join("staged-link");
+            std::os::unix::fs::symlink(dir.join("one.toml"), &staged).unwrap();
+            std::fs::rename(&staged, &link).unwrap();
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn live_capacity_sees_a_replacement_with_the_same_size_and_mtime() {
+        let dir = std::env::temp_dir().join(format!("octo-live-same-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("octomesh.toml");
+        std::fs::write(&path, capped_config(3)).unwrap();
+        let config = MeshConfig::load_from_path(&path).unwrap();
+        let router = MeshRouter::new(config, Blackboard::open_in_memory().unwrap(), ".");
+        assert_eq!(router.capacity("peer"), 3);
+        assert_lowered_capacity_blocks_claims(&router, || {
+            let before = std::fs::metadata(&path).unwrap();
+            std::fs::write(&path, capped_config(1)).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(before.modified().unwrap())
+                .unwrap();
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -149,7 +149,9 @@ impl Jobs {
     ) -> Result<JobStatus> {
         request.working_dir = Some(router.validate_request(&request)?);
         let pending = PendingJob {
-            config: config.canonicalize()?,
+            // Keep symlink components so the worker's live capacity follows
+            // a retargeted config link.
+            config: std::path::absolute(config)?,
             db: db.canonicalize()?,
             cwd: cwd.to_owned(),
             request,

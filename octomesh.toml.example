@@ -5,7 +5,7 @@ adapter_runner = ["uv", "run", "--project", "adapters", "python", "-m", "octomes
 # Set this when starting the mesh outside the OctoMesh checkout.
 # adapter_runner_dir = "/absolute/path/to/octomesh-cli"
 agent_timeout_secs = 5400
-queue_timeout_secs = 300
+queue_timeout_secs = 1800
 failover_when_busy = false
 deny_paths = []
 # Run each agent attempt in a transient systemd user scope with this memory limit.

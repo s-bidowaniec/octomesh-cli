@@ -108,7 +108,8 @@ pub struct MeshConfig {
     pub peers: HashMap<String, PeerConfig>,
     /// File the config was loaded from. The router re-reads `max_concurrent`
     /// from it while jobs wait for a slot; every other setting is fixed when
-    /// the job starts.
+    /// the job starts. The path is absolute but keeps its symlink components,
+    /// so retargeting a symlinked config takes effect.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
 }
@@ -120,9 +121,15 @@ impl MeshConfig {
             path: path_ref.to_path_buf(),
             source,
         })?;
-        let mut cfg: MeshConfig = toml::from_str(&raw)?;
+        let mut cfg = Self::parse(&raw)?;
+        cfg.source_path = Some(std::path::absolute(path_ref).unwrap_or_else(|_| path_ref.into()));
+        Ok(cfg)
+    }
+
+    /// Parse and validate config text. `source_path` is left unset.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let cfg: MeshConfig = toml::from_str(raw)?;
         cfg.validate()?;
-        cfg.source_path = Some(fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.into()));
         Ok(cfg)
     }
 

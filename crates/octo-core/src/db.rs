@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Instant;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -16,6 +17,8 @@ pub const WORKER_LOCK_FILE: &str = "worker.lock";
 const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Lock wait for withdrawing a queue entry; a leftover entry is harmless.
 const WITHDRAW_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Poll interval while a deadline-bound claim waits for this process's connection.
+const CONN_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -124,7 +127,17 @@ pub(crate) struct PeerWait<'a> {
     board: &'a Blackboard,
     peer: &'a str,
     job_id: &'a str,
+    /// Wall-clock deadline stored with the queue entry for other processes.
     deadline: i64,
+    /// The same deadline on this process's monotonic clock.
+    give_up: Instant,
+}
+
+impl PeerWait<'_> {
+    /// Instant after which a queued claim is never admitted.
+    pub(crate) fn give_up(&self) -> Instant {
+        self.give_up
+    }
 }
 
 /// Why a peer cannot take work right now because of its health state.
@@ -201,6 +214,11 @@ impl PeerLease<'_> {
     /// (across jobs, with no other outcome in between) the peer is rate
     /// limited for `cooldown_secs` and the count starts again. Returns whether
     /// this call started the cooldown.
+    ///
+    /// Each strike records the peer's `peer_health.updated_at`. Every other
+    /// outcome or reset writes that column, including those of binaries that
+    /// predate the strike table and cannot clear it, so a changed value means
+    /// the run of timeouts was interrupted and the count starts again.
     pub(crate) fn finish_agent_timeout(
         &self,
         strikes: u32,
@@ -216,10 +234,21 @@ impl PeerLease<'_> {
         )?;
         let mut cooled = false;
         if released != 0 {
+            let stamp: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM peer_health WHERE peer_name = ?1",
+                    [self.peer],
+                    |row| row.get(0),
+                )
+                .optional()?;
             tx.execute(
-                "INSERT INTO peer_timeouts (peer_name, strikes) VALUES (?1, 1)
+                "DELETE FROM peer_timeouts WHERE peer_name = ?1 AND health_stamp IS NOT ?2",
+                params![self.peer, stamp],
+            )?;
+            tx.execute(
+                "INSERT INTO peer_timeouts (peer_name, strikes, health_stamp) VALUES (?1, 1, ?2)
                  ON CONFLICT(peer_name) DO UPDATE SET strikes = strikes + 1",
-                [self.peer],
+                params![self.peer, stamp],
             )?;
             let count: u32 = tx.query_row(
                 "SELECT strikes FROM peer_timeouts WHERE peer_name = ?1",
@@ -414,10 +443,20 @@ impl Blackboard {
 
             CREATE TABLE IF NOT EXISTS peer_timeouts (
                 peer_name TEXT PRIMARY KEY,
-                strikes INTEGER NOT NULL
+                strikes INTEGER NOT NULL,
+                health_stamp TEXT
             );
             ",
         )?;
+        // Development builds created the table without the health stamp.
+        let has_stamp: bool = tx.query_row(
+            "SELECT count(*) FROM pragma_table_info('peer_timeouts') WHERE name = 'health_stamp'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_stamp {
+            tx.execute("ALTER TABLE peer_timeouts ADD COLUMN health_stamp TEXT", [])?;
+        }
         let schema_version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if schema_version == 0 {
             // Draft builds stored broadcasts as 'all' and shared one read flag.
@@ -475,11 +514,14 @@ impl Blackboard {
         job_id: &'a str,
         deadline_millis: i64,
     ) -> PeerWait<'a> {
+        let budget = deadline_millis - Utc::now().timestamp_millis();
         PeerWait {
             board: self,
             peer,
             job_id,
             deadline: deadline_millis,
+            give_up: Instant::now()
+                + std::time::Duration::from_millis(u64::try_from(budget).unwrap_or(0)),
         }
     }
 
@@ -507,6 +549,11 @@ impl Blackboard {
     /// lowered while the claim waited for the lock is honoured. The claim
     /// waits at most `lock_wait` for another process's write lock and then
     /// fails with `SQLITE_BUSY`.
+    ///
+    /// A queued claim returns `TimedOut` instead of waiting past its
+    /// deadline for this process's connection or another process's write
+    /// lock, and it never grants a lease once the deadline has passed, even
+    /// if the queue scan or the capacity read used up the time.
     pub(crate) fn claim_peer_within<'a>(
         &'a self,
         peer: &'a str,
@@ -515,13 +562,46 @@ impl Blackboard {
         wait: Option<&PeerWait<'_>>,
         lock_wait: std::time::Duration,
     ) -> Result<Admission<'a>, DbError> {
-        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let give_up = wait.map(PeerWait::give_up);
+        let Some(mut conn) = self.lock_conn_until(give_up)? else {
+            return Ok(Admission::TimedOut);
+        };
+        let lock_wait = give_up.map_or(lock_wait, |give_up| {
+            lock_wait.min(give_up.saturating_duration_since(Instant::now()))
+        });
         conn.busy_timeout(lock_wait)?;
         let result = self.claim_locked(&mut conn, peer, capacity, lease_secs, wait);
         let restored = conn.busy_timeout(DEFAULT_LOCK_WAIT);
         let admission = result?;
         restored?;
         Ok(admission)
+    }
+
+    /// Lock this process's connection, or return `None` once `give_up` passes.
+    fn lock_conn_until(
+        &self,
+        give_up: Option<Instant>,
+    ) -> Result<Option<MutexGuard<'_, Connection>>, DbError> {
+        let Some(give_up) = give_up else {
+            return self
+                .conn
+                .lock()
+                .map(Some)
+                .map_err(|_| DbError::LockPoisoned);
+        };
+        loop {
+            match self.conn.try_lock() {
+                Ok(conn) => return Ok(Some(conn)),
+                Err(TryLockError::Poisoned(_)) => return Err(DbError::LockPoisoned),
+                Err(TryLockError::WouldBlock) => {
+                    let left = give_up.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(left.min(CONN_LOCK_POLL));
+                }
+            }
+        }
     }
 
     fn claim_locked<'a>(
@@ -532,10 +612,20 @@ impl Blackboard {
         lease_secs: u64,
         wait: Option<&PeerWait<'_>>,
     ) -> Result<Admission<'a>, DbError> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expired = || wait.is_some_and(|wait| Instant::now() >= wait.give_up);
+        let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            // The lock wait was cut to the remaining time.
+            Err(err)
+                if expired()
+                    && err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                return Ok(Admission::TimedOut);
+            }
+            tx => tx?,
+        };
         let now = Utc::now();
         let millis = now.timestamp_millis();
-        if wait.is_some_and(|wait| wait.deadline <= millis) {
+        if expired() || wait.is_some_and(|wait| wait.deadline <= millis) {
             return Ok(Admission::TimedOut);
         }
         tx.execute(
@@ -593,6 +683,11 @@ impl Blackboard {
         }
         let slots_in_use = Self::slots_in_use(&tx, peer, millis)?;
         let capacity = capacity();
+        if expired() {
+            // Dropping the transaction rolls back this claim's queue changes;
+            // the caller withdraws its entry.
+            return Ok(Admission::TimedOut);
+        }
         if slots_in_use.saturating_add(rank) >= capacity {
             let queued = tx.query_row(
                 "SELECT count(*) FROM peer_queue WHERE peer_name = ?1",
@@ -715,26 +810,30 @@ impl Blackboard {
         Ok(())
     }
 
+    /// Mark peers ready and clear their timeout strikes, both or neither.
+    /// Returns the number of peer health rows updated.
     pub fn reset_peer_health(&self, peer_name: Option<&str>) -> Result<usize, DbError> {
-        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
         match peer_name {
-            Some(name) => conn.execute("DELETE FROM peer_timeouts WHERE peer_name = ?1", [name])?,
-            None => conn.execute("DELETE FROM peer_timeouts", [])?,
+            Some(name) => tx.execute("DELETE FROM peer_timeouts WHERE peer_name = ?1", [name])?,
+            None => tx.execute("DELETE FROM peer_timeouts", [])?,
         };
         let affected = match peer_name {
-            Some(name) => conn.execute(
+            Some(name) => tx.execute(
                 "UPDATE peer_health
                  SET health = 'ready', cooldown_until = NULL, last_error = NULL, updated_at = ?2
                  WHERE peer_name = ?1",
                 params![name, now],
             )?,
-            None => conn.execute(
+            None => tx.execute(
                 "UPDATE peer_health
                  SET health = 'ready', cooldown_until = NULL, last_error = NULL, updated_at = ?1",
                 params![now],
             )?,
         };
+        tx.commit()?;
         Ok(affected)
     }
 
@@ -1492,6 +1591,166 @@ mod tests {
         board.reset_peer_health(None).unwrap();
         assert!(!claim().finish_agent_timeout(2, 120, None).unwrap());
         assert!(claim().finish_agent_timeout(2, 120, None).unwrap());
+    }
+
+    fn strikes(board: &Blackboard) -> Option<u32> {
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT strikes FROM peer_timeouts WHERE peer_name = 'peer'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn failed_reset_keeps_the_timeout_strikes() {
+        let board = Blackboard::open_in_memory().unwrap();
+        for _ in 0..2 {
+            let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+                panic!("expected lease")
+            };
+            assert!(!lease.finish_agent_timeout(3, 120, None).unwrap());
+        }
+        assert_eq!(strikes(&board), Some(2));
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_health BEFORE UPDATE ON peer_health
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        assert!(board.reset_peer_health(Some("peer")).is_err());
+        assert!(board.reset_peer_health(None).is_err());
+        assert_eq!(
+            strikes(&board),
+            Some(2),
+            "strike deletion was not rolled back"
+        );
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_health")
+            .unwrap();
+        assert_eq!(board.reset_peer_health(Some("peer")).unwrap(), 1);
+        assert_eq!(board.reset_peer_health(Some("missing")).unwrap(), 0);
+        assert_eq!(strikes(&board), None);
+    }
+
+    #[test]
+    fn strikes_before_an_older_binarys_health_update_are_discarded() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let timeout = || match board.claim_peer("peer", 1, 60, None).unwrap() {
+            Admission::Granted(lease) => lease.finish_agent_timeout(3, 120, None).unwrap(),
+            _ => panic!("expected lease"),
+        };
+        // The statements an older binary runs for a success and for a reset;
+        // neither knows about peer_timeouts.
+        let old_binary = [
+            "UPDATE peer_health SET health = 'ready', cooldown_until = NULL,
+                 last_error = NULL, updated_at = ?1 WHERE peer_name = 'peer'
+             AND (health = 'ready' OR julianday(cooldown_until) <= julianday(?1))",
+            "UPDATE peer_health SET health = 'ready', cooldown_until = NULL,
+                 last_error = NULL, updated_at = ?1 WHERE peer_name = 'peer'",
+        ];
+        for statement in old_binary {
+            assert!(!timeout());
+            assert!(!timeout());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            board
+                .conn
+                .lock()
+                .unwrap()
+                .execute(statement, [Utc::now().to_rfc3339()])
+                .unwrap();
+            assert!(!timeout(), "a stale strike started the cooldown");
+            assert_eq!(strikes(&board), Some(1));
+            board.reset_peer_health(None).unwrap();
+        }
+        // Without an intervening update the third timeout still counts.
+        assert!(!timeout());
+        assert!(!timeout());
+        assert!(timeout());
+    }
+
+    #[test]
+    fn timeout_strikes_table_gains_the_health_stamp_on_open() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peer_timeouts (peer_name TEXT PRIMARY KEY, strikes INTEGER NOT NULL);
+             INSERT INTO peer_timeouts VALUES ('peer', 2);",
+        )
+        .unwrap();
+        let board = Blackboard {
+            conn: Arc::new(Mutex::new(conn)),
+            job_root: None,
+        };
+        board.init_schema().unwrap();
+        board.init_schema().unwrap();
+        // The unstamped strikes predate any health stamp and are discarded.
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        assert!(!lease.finish_agent_timeout(3, 120, None).unwrap());
+        assert_eq!(strikes(&board), Some(1));
+    }
+
+    #[test]
+    fn queued_claim_gives_up_while_this_process_holds_the_connection() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _conn = board.conn.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            });
+            locked_rx.recv().unwrap();
+            let start = Instant::now();
+            let wait = board.peer_wait("peer", "job-a", Utc::now().timestamp_millis() + 200);
+            let admission = board
+                .claim_peer_within("peer", &|| 1, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert!(matches!(admission, Admission::TimedOut));
+            assert!(
+                elapsed < std::time::Duration::from_millis(1000),
+                "{elapsed:?}"
+            );
+            holder.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn slow_capacity_read_past_the_deadline_grants_no_lease() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let wait = board.peer_wait("peer", "job-a", Utc::now().timestamp_millis() + 50);
+        let stalled = || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            4
+        };
+        let admission = board
+            .claim_peer_within("peer", &stalled, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+            .unwrap();
+        assert!(matches!(admission, Admission::TimedOut));
+        drop(admission);
+        let state = board.list_peer_states().unwrap();
+        assert!(state.iter().all(|state| state.slots_in_use == 0));
+        // The same claim with time to spare is granted.
+        let later = board.peer_wait("peer", "job-a", far_deadline());
+        assert!(matches!(
+            board
+                .claim_peer_within("peer", &stalled, 60, Some(&later), DEFAULT_LOCK_WAIT)
+                .unwrap(),
+            Admission::Granted(_)
+        ));
     }
 
     fn tempfile_dir() -> PathBuf {
