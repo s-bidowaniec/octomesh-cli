@@ -7,6 +7,11 @@ adapter_runner = ["uv", "run", "--project", "adapters", "python", "-m", "octomes
 agent_timeout_secs = 5400
 queue_timeout_secs = 300
 failover_when_busy = false
+# Let an agent-mode job target a peer with the caller's own name (for example
+# `octo ask claude --mode agent` from a Claude session). The job runs as a new
+# process; OCTOMESH_CALLER_CHAIN and max_depth still stop recursion. Quick mode
+# always refuses a self-call. Set to false for the old strict behaviour.
+allow_self_agent = true
 deny_paths = []
 # Run each agent attempt in a transient systemd user scope with this memory limit.
 # agent_memory_max = "8G"

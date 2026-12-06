@@ -77,6 +77,7 @@ fn test_config() -> MeshConfig {
         agent_memory_max: None,
         queue_timeout_secs: 300,
         failover_when_busy: false,
+        allow_self_agent: true,
     }
 }
 

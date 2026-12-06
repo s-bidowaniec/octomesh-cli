@@ -95,6 +95,13 @@ tables. Back up the DB before upgrading. Restore that backup for a rollback.
   The last entry in `OCTOMESH_CALLER_CHAIN` overrides both CLI `--caller`
   and MCP `caller` when the chain has entries.
   The vendor's native MCP settings and project trust still apply.
+- Anti-loop rules: a peer in `OCTOMESH_CALLER_CHAIN` is never invoked
+  again ("already in the delegation chain"), and the depth never exceeds
+  `max_depth`. Quick mode refuses a target with the caller's own name.
+  Agent mode accepts it while `allow_self_agent = true` (the default),
+  because the job runs as a separate process; the child's chain then
+  contains that name, so a self-delegated job cannot delegate to itself
+  again. Set `allow_self_agent = false` to refuse agent-mode self-calls too.
 - `deny_paths` contains absolute paths. OctoMesh rejects a working
   directory inside a denied path, resolving symlinks before the check.
   It adds the same paths to the prompt as hard rules. Native agent

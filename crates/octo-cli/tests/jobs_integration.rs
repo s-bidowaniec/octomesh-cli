@@ -370,7 +370,7 @@ fn callback_inherits_caller_depth_and_mesh_from_another_directory() {
     assert!(parent["loop"]["stderr"]
         .as_str()
         .unwrap()
-        .contains("cannot invoke itself"));
+        .contains("already in the delegation chain"));
     assert_ne!(parent["too_deep"]["code"], 0);
     assert!(parent["too_deep"]["stderr"]
         .as_str()

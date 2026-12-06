@@ -54,6 +54,10 @@ fn default_max_depth() -> u32 {
     2
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_cooldown_secs() -> u64 {
     300
 }
@@ -102,6 +106,10 @@ pub struct MeshConfig {
     pub queue_timeout_secs: u64,
     #[serde(default)]
     pub failover_when_busy: bool,
+    /// Let an agent-mode job target a peer with the caller's own name. The caller
+    /// chain and `max_depth` still bound recursion; quick mode always refuses it.
+    #[serde(default = "default_true")]
+    pub allow_self_agent: bool,
     #[serde(default)]
     pub roles: HashMap<String, Vec<String>>,
     #[serde(default)]
@@ -254,6 +262,7 @@ mod tests {
             agent_memory_max: None,
             queue_timeout_secs: 300,
             failover_when_busy: false,
+            allow_self_agent: true,
             roles,
             peers,
         }

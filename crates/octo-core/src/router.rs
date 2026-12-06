@@ -22,6 +22,9 @@ pub enum MeshError {
     #[error("Anti-loop violation: peer '{caller}' cannot invoke itself")]
     SelfInvocation { caller: String },
 
+    #[error("Anti-loop violation: peer '{peer}' is already in the delegation chain")]
+    AncestorLoop { peer: String },
+
     #[error("Unknown peer or role target '{0}'")]
     UnknownTarget(String),
 
@@ -200,6 +203,30 @@ impl MeshRouter {
         &self.board
     }
 
+    /// Whether `peer` counts as the caller invoking itself under the self-call policy.
+    ///
+    /// Quick mode runs in the caller's own session, so it always refuses a
+    /// same-named peer. A detached agent-mode job runs in a new process; it is
+    /// allowed when `allow_self_agent` is set, and recursion stays bounded by the
+    /// caller chain (`ancestors`) and `max_depth`.
+    fn is_self(&self, req: &RouteRequest, peer: &str) -> bool {
+        !req.caller.is_empty()
+            && peer == req.caller
+            && !(req.effective_mode() == RequestMode::Agent && self.config.allow_self_agent)
+    }
+
+    /// The `OCTOMESH_CALLER_CHAIN` a child spawned on `peer` for `req` inherits.
+    fn child_chain(&self, req: &RouteRequest, peer: &str) -> Vec<String> {
+        let mut chain = self.ancestors.clone();
+        if !req.caller.is_empty() && !chain.iter().any(|c| c == &req.caller) {
+            chain.push(req.caller.clone());
+        }
+        if !chain.iter().any(|c| c == peer) {
+            chain.push(peer.to_owned());
+        }
+        chain
+    }
+
     fn candidates(&self, req: &RouteRequest) -> Result<Vec<String>, MeshError> {
         let effective_depth = req.depth.max(self.min_depth);
         if effective_depth > self.config.max_depth {
@@ -209,14 +236,14 @@ impl MeshRouter {
             });
         }
 
-        if !req.caller.is_empty() && req.caller == req.target {
+        if self.is_self(req, &req.target) {
             return Err(MeshError::SelfInvocation {
                 caller: req.caller.clone(),
             });
         }
         if self.ancestors.iter().any(|a| a == &req.target) {
-            return Err(MeshError::SelfInvocation {
-                caller: req.target.clone(),
+            return Err(MeshError::AncestorLoop {
+                peer: req.target.clone(),
             });
         }
 
@@ -229,7 +256,7 @@ impl MeshRouter {
         let candidates = self.candidates(req)?;
         if req.effective_mode() == RequestMode::Agent
             && !candidates.iter().any(|peer| {
-                peer != &req.caller
+                !self.is_self(req, peer)
                     && !self.ancestors.contains(peer)
                     && self.config.peers[peer].adapter != "dbus"
             })
@@ -353,9 +380,7 @@ impl MeshRouter {
                 return Err(MeshError::Cancelled);
             }
             // Also prevent self-delegation or ancestor loop when target was a role
-            if (!req.caller.is_empty() && peer_name == req.caller)
-                || self.ancestors.iter().any(|a| a == &peer_name)
-            {
+            if self.is_self(&req, &peer_name) || self.ancestors.iter().any(|a| a == &peer_name) {
                 if let Some(run) = &run {
                     run.log(&peer_name, "skipped_caller_or_ancestor");
                 }
@@ -407,13 +432,7 @@ impl MeshRouter {
                 "OCTOMESH_READONLY".to_string(),
                 u8::from(req.readonly).to_string(),
             );
-            let mut chain = self.ancestors.clone();
-            if !req.caller.is_empty() && !chain.iter().any(|c| c == &req.caller) {
-                chain.push(req.caller.clone());
-            }
-            if !chain.iter().any(|c| c == &peer_name) {
-                chain.push(peer_name.clone());
-            }
+            let chain = self.child_chain(&req, &peer_name);
             env.insert("OCTOMESH_CALLER_CHAIN".to_string(), chain.join(","));
 
             let adapter_req = AdapterRequest {
@@ -783,6 +802,156 @@ mod tests {
             "non-sensitive values stay visible"
         );
         assert!(out.contains("***"));
+    }
+
+    fn mesh(extra: &str, min_depth: u32, ancestors: &[&str]) -> MeshRouter {
+        let config: MeshConfig = toml::from_str(&format!(
+            r#"max_depth = 2
+adapter_runner = ["true"]
+{extra}
+[roles]
+coder = ["primary", "backup"]
+[peers.primary]
+adapter = "mock"
+[peers.backup]
+adapter = "mock"
+"#
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        MeshRouter::new(
+            config,
+            Blackboard::open_in_memory().unwrap(),
+            env!("CARGO_MANIFEST_DIR"),
+        )
+        .with_env_context(
+            min_depth,
+            ancestors.iter().map(|a| (*a).to_owned()).collect(),
+        )
+    }
+
+    fn request(target: &str, mode: RequestMode) -> RouteRequest {
+        RouteRequest {
+            target: target.into(),
+            prompt: "test".into(),
+            caller: "primary".into(),
+            depth: 0,
+            include_diff: false,
+            readonly: false,
+            mode,
+            working_dir: Some(".".into()),
+        }
+    }
+
+    #[test]
+    fn agent_mode_allows_same_named_caller_without_chain() {
+        let router = mesh("", 0, &[]);
+        router
+            .validate_request(&request("primary", RequestMode::Agent))
+            .expect("a detached agent job may target a peer with the caller's name");
+    }
+
+    #[test]
+    fn agent_mode_still_refuses_ancestor() {
+        let router = mesh("", 1, &["primary"]);
+        let err = router
+            .validate_request(&request("primary", RequestMode::Agent))
+            .unwrap_err();
+        assert!(
+            matches!(&err, MeshError::AncestorLoop { peer } if peer == "primary"),
+            "{err:?}"
+        );
+        assert!(err
+            .to_string()
+            .contains("peer 'primary' is already in the delegation chain"));
+    }
+
+    #[test]
+    fn quick_mode_still_refuses_self() {
+        let router = mesh("", 0, &[]);
+        let err = router
+            .validate_request(&request("primary", RequestMode::Quick))
+            .unwrap_err();
+        assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
+        let mut readonly = request("primary", RequestMode::Agent);
+        readonly.readonly = true;
+        let err = router.validate_request(&readonly).unwrap_err();
+        assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn depth_limit_still_applies() {
+        let router = mesh("", 3, &[]);
+        let err = router
+            .validate_request(&request("primary", RequestMode::Agent))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MeshError::MaxDepthExceeded {
+                    depth: 3,
+                    max_depth: 2
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn allow_self_agent_false_restores_old_behaviour() {
+        let router = mesh("allow_self_agent = false", 0, &[]);
+        assert!(!router.config().allow_self_agent);
+        let err = router
+            .validate_request(&request("primary", RequestMode::Agent))
+            .unwrap_err();
+        assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
+        // A role still resolves, but only to peers other than the caller.
+        let role = request("coder", RequestMode::Agent);
+        router.validate_request(&role).unwrap();
+        assert_eq!(router.candidates(&role).unwrap(), ["primary", "backup"]);
+        assert!(router.is_self(&role, "primary"));
+    }
+
+    #[test]
+    fn allow_self_agent_defaults_to_true() {
+        assert!(mesh("", 0, &[]).config().allow_self_agent);
+    }
+
+    #[test]
+    fn role_target_keeps_caller_as_agent_candidate() {
+        let router = mesh("", 0, &[]);
+        let role = request("coder", RequestMode::Agent);
+        router.validate_request(&role).unwrap();
+        assert!(!router.is_self(&role, "primary"));
+        // With the other peer already in the chain, the caller alone stays eligible.
+        let nested = mesh("", 1, &["backup"]);
+        nested.validate_request(&role).unwrap();
+    }
+
+    #[test]
+    fn self_delegated_child_chain_blocks_recursion() {
+        // A child spawned for caller=primary, peer=primary inherits this chain and depth.
+        let parent = mesh("", 0, &[]);
+        let req = request("primary", RequestMode::Agent);
+        parent.validate_request(&req).unwrap();
+        let chain = parent.child_chain(&req, "primary");
+        assert_eq!(chain, ["primary"]);
+        let child = mesh("", req.depth + 1, &["primary"]);
+        let err = child
+            .validate_request(&request("primary", RequestMode::Agent))
+            .unwrap_err();
+        assert!(matches!(err, MeshError::AncestorLoop { .. }), "{err:?}");
+        // The child may still delegate to a different peer, within max_depth.
+        child
+            .validate_request(&request("backup", RequestMode::Agent))
+            .unwrap();
+        let grandchild = mesh("", 3, &["primary", "backup"]);
+        assert!(matches!(
+            grandchild
+                .validate_request(&request("backup", RequestMode::Agent))
+                .unwrap_err(),
+            MeshError::MaxDepthExceeded { .. } | MeshError::AncestorLoop { .. }
+        ));
     }
 
     #[test]

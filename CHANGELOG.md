@@ -14,5 +14,12 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
 
 ### Fixed
 
+- Agent-mode jobs may target a peer with the caller's own name (for example
+  `octo ask claude --mode agent` from a Claude session) instead of failing with
+  "cannot invoke itself". New config key `allow_self_agent` (default `true`);
+  set it to `false` for the previous behaviour. Quick mode still refuses
+  self-calls, and the caller chain and `max_depth` still bound recursion. A
+  peer already in the caller chain now fails with the distinct error
+  "Anti-loop violation: peer '<name>' is already in the delegation chain".
 - Update bundled SQLite to address RUSTSEC-2026-0459 and replace the yanked
   `pin-project-lite` version in the lockfile.
