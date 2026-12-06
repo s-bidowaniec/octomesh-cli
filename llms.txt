@@ -23,6 +23,7 @@ Start with AGENTS.md. Run `just check` to verify a change.
 - [docs/adr/README.md](docs/adr/README.md): decision records
 - [docs/adr/0000-template.md](docs/adr/0000-template.md): ADR template
 - [docs/adr/0001-adopt-platform-contract.md](docs/adr/0001-adopt-platform-contract.md): adoption decision
+- [docs/adr/0002-cli-error-contract.md](docs/adr/0002-cli-error-contract.md): CLI error object and migration
 - [planning/README.md](planning/README.md): acceptance criteria and test traceability
 
 ## Schemas
@@ -30,6 +31,7 @@ Start with AGENTS.md. Run `just check` to verify a change.
 - [schemas/cli-envelope.v1.schema.json](schemas/cli-envelope.v1.schema.json): machine CLI output
 - [schemas/error-codes.v1.json](schemas/error-codes.v1.json): error code to exit code catalog
 - [schemas/log-record.v1.schema.json](schemas/log-record.v1.schema.json): log line
+- [schemas/cli-error.v1.schema.json](schemas/cli-error.v1.schema.json): `octo ask` / `octo job` error object
 
 ## Octomesh operation
 

@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:octomesh:schema:cli-error:1",
+  "title": "Octomesh CLI error object v1",
+  "$comment": "Printed as one JSON line on stdout when `octo ask` or `octo job ...` fails. This is an Octomesh-owned contract that deviates from the shared cli-envelope/1 (see docs/adr/0002-cli-error-contract.md). Consumers decide on error.code and the exit code, never on error.message, and ignore unknown fields.",
+  "type": "object",
+  "required": ["schema_version", "error"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "cli-error/1" },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "config", "db"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "invalid_config",
+            "internal",
+            "invalid_request",
+            "self_invocation",
+            "max_depth",
+            "unknown_target",
+            "invalid_job_id",
+            "unknown_job",
+            "peers_unavailable",
+            "queue_timeout"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "config": {
+          "type": "string",
+          "description": "Resolved config path. Bytes that are not UTF-8 are replaced with U+FFFD."
+        },
+        "db": {
+          "type": "string",
+          "description": "Resolved blackboard path. Bytes that are not UTF-8 are replaced with U+FFFD."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "exit_codes": {
+      "$comment": "Exit status per code. 0 success; 5 and 124 are `job wait` outcomes that print a job status, not this object.",
+      "const": {
+        "invalid_config": 1,
+        "internal": 1,
+        "invalid_request": 2,
+        "self_invocation": 2,
+        "max_depth": 2,
+        "unknown_target": 2,
+        "invalid_job_id": 3,
+        "unknown_job": 3,
+        "peers_unavailable": 4,
+        "queue_timeout": 4
+      }
+    }
+  }
+}

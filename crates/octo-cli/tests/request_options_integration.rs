@@ -203,11 +203,27 @@ fn error_of(result: &Value) -> &str {
     result["outcome"]["error"].as_str().unwrap()
 }
 
+/// A rejected option: exit 2, the `cli-error/1` object with `invalid_request`
+/// on stdout, and the detail in both the object and stderr.
 fn assert_invalid_request(output: &Output, expected: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("invalid_request"), "{stderr}");
     assert!(stderr.contains(expected), "{stderr}");
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "no error object: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(error["schema_version"], "cli-error/1", "{error}");
+    assert_eq!(error["error"]["code"], "invalid_request", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(expected),
+        "{error}"
+    );
 }
 
 /// A model-shaped placeholder built at runtime, so no credential-like literal
@@ -932,8 +948,9 @@ fn cancelling_during_worker_startup_ends_promptly_while_the_lock_is_held() {
 }
 
 #[test]
-fn other_request_errors_keep_their_exit_status_and_text() {
-    // Neither new option is used, so the pre-existing contract applies.
+fn other_request_errors_use_the_cli_error_contract() {
+    // Neither new option is used: the request error keeps its message and is
+    // classified by the `cli-error/1` contract (ADR 0002) like any other.
     let mesh = Mesh::new("");
     let missing = mesh.work.join("missing");
     let mut cmd = mesh.command();
@@ -948,12 +965,13 @@ fn other_request_errors_keep_their_exit_status_and_text() {
     .arg(&missing);
     let output = run(cmd);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(
         stderr.contains("Invalid agent request: cannot resolve working_dir"),
         "{stderr}"
     );
-    assert!(!stderr.contains("invalid_request"), "{stderr}");
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_request", "{error}");
 
     let mut mcp = Mcp::start(&mesh);
     let reply = mcp.ask(json!({
@@ -963,10 +981,11 @@ fn other_request_errors_keep_their_exit_status_and_text() {
     assert_eq!(reply["isError"], true, "{reply}");
     let text = reply_text(&reply);
     assert!(
-        text.starts_with("mesh_ask failed: Invalid agent request: cannot resolve working_dir"),
+        text.starts_with(
+            "mesh_ask failed: [invalid_request] Invalid agent request: cannot resolve working_dir"
+        ),
         "{text}"
     );
-    assert!(!text.contains("invalid_request"), "{text}");
 }
 
 /// Stub `octo` for the README polling script: fixed submit output and state.

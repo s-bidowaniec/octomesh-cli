@@ -6,6 +6,7 @@ use crate::db::{
 use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -45,8 +46,8 @@ pub enum MeshError {
     InvalidRequest(String),
 
     /// Rejected per-request option (`model` or `queue_timeout_secs`). Kept
-    /// apart from [`MeshError::InvalidRequest`] so only these rejections use
-    /// the `invalid_request` CLI exit code and MCP prefix.
+    /// apart from [`MeshError::InvalidRequest`] for its message; the CLI error
+    /// contract classifies both as `invalid_request` (exit 2).
     #[error("Invalid request option: {0}")]
     InvalidOption(String),
 
@@ -314,7 +315,12 @@ pub struct MeshRouter {
     working_dir: PathBuf,
     min_depth: u32,
     ancestors: Vec<String>,
-    callback_env: HashMap<String, String>,
+    /// Environment for nested callbacks, kept as native strings: a selected
+    /// config or blackboard path may hold bytes that are not UTF-8. UTF-8
+    /// values are copied into the adapter request's `env`; non-UTF-8 values
+    /// are left out of it and reach the spawned runner only through its
+    /// process environment.
+    callback_env: HashMap<String, OsString>,
     live: Mutex<LiveCaps>,
 }
 
@@ -562,7 +568,7 @@ impl MeshRouter {
         (live.caps.get(peer).copied().unwrap_or(fallback), stamp)
     }
 
-    pub fn with_callback_env(mut self, env: HashMap<String, String>) -> Self {
+    pub fn with_callback_env(mut self, env: HashMap<String, OsString>) -> Self {
         self.callback_env = env;
         self
     }
@@ -985,7 +991,19 @@ impl MeshRouter {
             };
 
             let mut env = peer_cfg.env.clone();
-            env.extend(self.callback_env.clone());
+            for (key, value) in &self.callback_env {
+                match value.to_str() {
+                    Some(text) => {
+                        env.insert(key.clone(), text.to_owned());
+                    }
+                    // Adapters overlay `env` on the runner's environment, so a
+                    // lossy copy would replace the native value the runner
+                    // inherits from `invoke_adapter`. Leave the key out.
+                    None => {
+                        env.remove(key);
+                    }
+                }
+            }
             env.insert("OCTOMESH_DEFAULT_CALLER".to_string(), peer_name.clone());
             env.insert("OCTOMESH_DEPTH".to_string(), effective_depth.to_string());
             env.insert(
@@ -1314,6 +1332,8 @@ impl MeshRouter {
             .map_err(|e| MeshError::Subprocess(format!("Failed to serialize request: {e}")))?;
         let mut child = cmd
             .envs(&req.env)
+            // Native values, including the non-UTF-8 ones left out of `req.env`.
+            .envs(&self.callback_env)
             .spawn()
             .map_err(|e| MeshError::Subprocess(format!("Failed to spawn adapter runner: {e}")))?;
         #[cfg(unix)]

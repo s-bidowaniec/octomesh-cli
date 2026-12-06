@@ -51,6 +51,18 @@ for its current peer and can release only that lease. Retries renew it.
 After a worker crash the lease expires at the attempt deadline plus
 30 seconds of cleanup grace.
 
+Detached workers and nested callbacks receive the config path as it was
+selected, with symlinks unresolved, so a callback reads the file that path
+names when the callback starts, and admission reads the live
+`max_concurrent` (below) through the same path. A config that is not a
+regular file, such as a FIFO or `--config <(...)`, is read once and its
+limits stay fixed for that process. A stream placed at an implicit config
+location (`./octomesh.toml`, an enclosing directory or a global config
+directory) is selected like a regular file there; resolution never skips it
+for another config. Config paths that are not UTF-8, such as a symlink alias
+with a non-UTF-8 name, reach detached workers and nested callbacks byte for
+byte.
+
 Agent workers join a persistent FIFO queue on the first eligible peer
 in the order they reach that peer's queue.
 Admission and lease acquisition are atomic across processes. A queued job
@@ -123,7 +135,23 @@ minutes for a slot or a short cooldown before it fails with a queue
 timeout. Set `queue_timeout_secs = 300` to keep the old limit.
 `octomesh.toml.example` sets 1800, matching the default.
 `octo status` and `mesh_status` show each peer's occupied slots,
-configured capacity, and current queue length.
+configured capacity, and current queue length. The blackboard is shared, so
+both also list peers registered by other configs; `configured: false` marks
+a row that the active config does not define.
+
+A job runs under the configuration that admitted it. The submitting process
+stores that configuration (peers, roles, capacities, `deny_paths`) with the
+pending job in the private job directory, and the worker routes with it
+instead of re-reading `octomesh.toml`. A long-lived `mcp-serve` therefore
+serves one configuration for `mesh_status`, quick requests and agent jobs
+until it restarts; `mesh_status` reports `config_reload_pending` after the
+file changes. Replacing a regular startup config with a FIFO or another
+stream also counts as a pending edit, with a `config_reload_error` that
+names only the path; the probe never blocks on the stream. A server started
+from a stream reports no pending edit, because the stream cannot be read
+again. The worker deletes the stored request when it starts. Jobs
+queued by an older binary have no stored configuration and still read the
+file.
 
 ## State DB upgrade
 
@@ -185,9 +213,12 @@ older binary updated that peer's health timestamp in the meantime. Run
   It adds the same paths to the prompt as hard rules. Native agent
   processes run with the local user's permissions. Enforcing a deny list
   at filesystem access time requires host-level isolation.
-- `readonly: true` forces quick mode and the short timeout. The native
-  adapters choose their read-only permissions and omit custom CLI
-  arguments for those requests. Callbacks inherit the read-only setting.
+- `readonly: true` forces quick mode and the short timeout. A request that
+  also sets `mode: "agent"` explicitly is rejected as `invalid_request`. The
+  native adapters choose their read-only permissions and omit custom CLI
+  arguments for those requests. Callbacks inherit the read-only setting
+  (`OCTOMESH_READONLY=1`), which turns an agent request into a quick one with
+  a warning.
   D-Bus reviews retain their prompt-based read-only instructions.
 
 ## Vendor CLI options

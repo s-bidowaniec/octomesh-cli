@@ -1,0 +1,1 @@
+{"error":{"code":"E_NO_DATA","config":"/path/to/ws/octomesh.toml","db":"/path/to/ws/.octomesh/state.db","message":"Unknown job id"},"schema_version":"cli-error/1"}
