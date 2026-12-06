@@ -67,7 +67,12 @@ the path it was loaded from, without resolving symlinks, and parse it again
 when its content changes. Raising the limit admits queued jobs at once.
 Lowering it stops further admissions until the running jobs drop below the
 new limit. Retargeting a symlinked config or replacing the file in place
-both take effect. All other settings are fixed when a job starts.
+both take effect. The file is read before a claim takes the state DB's
+write lock; inside the transaction the claim only checks that the file is
+unchanged, so a slow config read never blocks other writers. If the path
+cannot be read or parsed, or resolves to something other than a regular
+file (such as a FIFO), the last good value is kept. All other settings are
+fixed when a job starts.
 
 `queue_timeout_secs` defaults to 1800. It is one budget per job, shared by
 every candidate peer in a role chain. A candidate reached after the budget
@@ -126,8 +131,10 @@ is created on open when missing; older binaries ignore it.
 Active legacy reservations count as occupied slots until their original
 deadline.
 
-Upgrade with a stop and switch, so that all processes sharing the DB run
-the same binary:
+Upgrade with a stop and switch. All processes sharing the DB must run the
+same binary; consistent admission and timeout-strike counting are
+guaranteed only then, and running old and new binaries side by side on one
+DB is not supported:
 
 1. Drain old workers until no job is `queued` or `running`, and stop
    long-lived `octo mcp-serve` processes.
@@ -138,14 +145,18 @@ the same binary:
 
 An older binary cannot clear the timeout count. A strike records the peer's
 health timestamp, and the next timeout discards strikes made before a
-health update by any binary, so a success or reset by an older process
-still ends the run. Prefer the stop and switch anyway.
+health update. This is a best effort only: an older binary's reset, or its
+success on a ready peer, updates that timestamp and ends the run, but its
+success while another job's cooldown is active leaves the timestamp
+unchanged, so earlier strikes survive and a later timeout can start a
+cooldown sooner than three in a row. Use the stop and switch.
 
-For a rollback, stop the new processes and restore the backup. If you keep
-the upgraded DB instead, the older binary ignores `peer_timeouts`. After a
-later upgrade, strikes left over from before the rollback are discarded at
-the next timeout once the older binary has recorded any outcome for that
-peer.
+For a rollback, stop the new processes and restore the backup taken before
+the upgrade. Keeping the upgraded DB with the older binary is not
+supported: the older binary ignores `peer_timeouts`, and strikes left over
+from before the rollback are discarded after a later upgrade only if the
+older binary updated that peer's health timestamp in the meantime. Run
+`octo reset` after such a later upgrade to clear them.
 
 ## Routing and filesystem access
 

@@ -19,6 +19,36 @@ const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5)
 const WITHDRAW_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// Poll interval while a deadline-bound claim waits for this process's connection.
 const CONN_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+/// How often a claim reloads a capacity that changed while it waited for the
+/// write lock before it uses the last value it read.
+const CAPACITY_RELOADS: u32 = 3;
+
+/// Where a claim gets a peer's slot limit.
+///
+/// `load` may do file IO and runs before the claim takes this process's
+/// connection or the write lock. `changed_since_load` runs inside the write
+/// transaction and must not block; when it reports a change, the claim rolls
+/// back, loads again and retries, so a limit changed while the claim waited
+/// for the lock is honoured.
+pub(crate) trait CapacitySource {
+    fn load(&self) -> u32;
+    fn changed_since_load(&self) -> bool {
+        false
+    }
+}
+
+/// A loaded capacity and, while the claim still reloads on changes, the
+/// source to check it against inside the transaction.
+struct LoadedCapacity<'c> {
+    value: u32,
+    check: Option<&'c dyn CapacitySource>,
+}
+
+impl<F: Fn() -> u32> CapacitySource for F {
+    fn load(&self) -> u32 {
+        self()
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -215,10 +245,12 @@ impl PeerLease<'_> {
     /// limited for `cooldown_secs` and the count starts again. Returns whether
     /// this call started the cooldown.
     ///
-    /// Each strike records the peer's `peer_health.updated_at`. Every other
-    /// outcome or reset writes that column, including those of binaries that
-    /// predate the strike table and cannot clear it, so a changed value means
-    /// the run of timeouts was interrupted and the count starts again.
+    /// Each strike records the peer's `peer_health.updated_at`. A binary that
+    /// predates the strike table cannot clear it, but its resets and most of
+    /// its outcomes write that column, so a changed value means the run of
+    /// timeouts was interrupted and the count starts again. This is best
+    /// effort: an older binary's success during an active cooldown leaves the
+    /// column unchanged, which is why mixed binaries on one DB are unsupported.
     pub(crate) fn finish_agent_timeout(
         &self,
         strikes: u32,
@@ -327,17 +359,26 @@ impl Drop for PeerWait<'_> {
         // A failed withdrawal cannot reorder the queue: the entry expires at
         // the job's deadline, admission prunes it once the job's worker is
         // gone, and the job's next queued claim on another peer moves it there
-        // with a fresh ticket. So the withdrawal waits only briefly for a lock
-        // held by another process instead of delaying a timeout or a cancel.
-        if let Ok(conn) = self.board.conn.lock() {
-            let _ = conn.busy_timeout(WITHDRAW_LOCK_WAIT);
-            if let Err(err) = conn.execute(
-                "DELETE FROM peer_queue WHERE job_id = ?1 AND peer_name = ?2",
-                params![self.job_id, self.peer],
-            ) {
-                tracing::warn!(peer = %self.peer, %err, "Could not withdraw queue entry");
+        // with a fresh ticket. So the withdrawal waits only briefly for this
+        // process's connection and for a lock held by another process instead
+        // of delaying a timeout or a cancel.
+        let give_up = Instant::now() + WITHDRAW_LOCK_WAIT;
+        match self.board.lock_conn_until(give_up) {
+            Ok(Some(conn)) => {
+                let lock_wait = give_up.saturating_duration_since(Instant::now());
+                let _ = conn.busy_timeout(lock_wait);
+                if let Err(err) = conn.execute(
+                    "DELETE FROM peer_queue WHERE job_id = ?1 AND peer_name = ?2",
+                    params![self.job_id, self.peer],
+                ) {
+                    tracing::warn!(peer = %self.peer, %err, "Could not withdraw queue entry");
+                }
+                let _ = conn.busy_timeout(DEFAULT_LOCK_WAIT);
             }
-            let _ = conn.busy_timeout(DEFAULT_LOCK_WAIT);
+            Ok(None) => {
+                tracing::warn!(peer = %self.peer, "State DB connection busy; queue entry left to expire");
+            }
+            Err(_) => {}
         }
     }
 }
@@ -494,6 +535,12 @@ impl Blackboard {
         Ok(())
     }
 
+    /// This process's connection, for tests that stall or inspect it.
+    #[cfg(test)]
+    pub(crate) fn test_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
+    }
+
     pub fn ensure_peers(&self, peer_names: &[String]) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let now = Utc::now().to_rfc3339();
@@ -545,50 +592,68 @@ impl Blackboard {
     /// workers with the same capacity view are admitted in FIFO order. A
     /// claim without `wait` never takes a slot that queued work could use.
     ///
-    /// `capacity` is evaluated while the write lock is held, so a limit
-    /// lowered while the claim waited for the lock is honoured. The claim
-    /// waits at most `lock_wait` for another process's write lock and then
-    /// fails with `SQLITE_BUSY`.
+    /// `capacity` is loaded before the claim takes the connection, and it is
+    /// checked for changes while the write lock is held, so a limit lowered
+    /// while the claim waited for the lock is honoured without reading the
+    /// config inside the transaction. The claim waits at most `lock_wait`
+    /// for another process's write lock and then fails with `SQLITE_BUSY`.
     ///
     /// A queued claim returns `TimedOut` instead of waiting past its
     /// deadline for this process's connection or another process's write
     /// lock, and it never grants a lease once the deadline has passed, even
-    /// if the queue scan or the capacity read used up the time.
+    /// if the queue scan, the capacity read, the lease write or the commit
+    /// used up the time.
+    ///
+    /// A claim without `wait` waits at most `lock_wait` in total for this
+    /// process's connection and the write lock, and fails with `SQLITE_BUSY`
+    /// when the connection stays held.
     pub(crate) fn claim_peer_within<'a>(
         &'a self,
         peer: &'a str,
-        capacity: &dyn Fn() -> u32,
+        capacity: &dyn CapacitySource,
         lease_secs: u64,
         wait: Option<&PeerWait<'_>>,
         lock_wait: std::time::Duration,
     ) -> Result<Admission<'a>, DbError> {
-        let give_up = wait.map(PeerWait::give_up);
-        let Some(mut conn) = self.lock_conn_until(give_up)? else {
-            return Ok(Admission::TimedOut);
-        };
-        let lock_wait = give_up.map_or(lock_wait, |give_up| {
-            lock_wait.min(give_up.saturating_duration_since(Instant::now()))
-        });
-        conn.busy_timeout(lock_wait)?;
-        let result = self.claim_locked(&mut conn, peer, capacity, lease_secs, wait);
-        let restored = conn.busy_timeout(DEFAULT_LOCK_WAIT);
-        let admission = result?;
-        restored?;
-        Ok(admission)
+        let give_up = wait.map_or_else(|| Instant::now() + lock_wait, PeerWait::give_up);
+        let mut reloads = 0;
+        loop {
+            let limit = capacity.load();
+            let Some(mut conn) = self.lock_conn_until(give_up)? else {
+                if wait.is_some() {
+                    return Ok(Admission::TimedOut);
+                }
+                return Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("state DB connection is busy in this process".into()),
+                )));
+            };
+            // The time spent loading the capacity and waiting for the
+            // connection comes out of the lock wait.
+            let lock_wait = lock_wait.min(give_up.saturating_duration_since(Instant::now()));
+            #[cfg(test)]
+            tests::before_lock_wait(&conn);
+            conn.busy_timeout(lock_wait)?;
+            let limit = LoadedCapacity {
+                value: limit,
+                check: (reloads < CAPACITY_RELOADS).then_some(capacity),
+            };
+            let result = self.claim_locked(&mut conn, peer, limit, lease_secs, wait);
+            let restored = conn.busy_timeout(DEFAULT_LOCK_WAIT);
+            let admission = result?;
+            restored?;
+            match admission {
+                Some(admission) => return Ok(admission),
+                None => reloads += 1,
+            }
+        }
     }
 
     /// Lock this process's connection, or return `None` once `give_up` passes.
     fn lock_conn_until(
         &self,
-        give_up: Option<Instant>,
+        give_up: Instant,
     ) -> Result<Option<MutexGuard<'_, Connection>>, DbError> {
-        let Some(give_up) = give_up else {
-            return self
-                .conn
-                .lock()
-                .map(Some)
-                .map_err(|_| DbError::LockPoisoned);
-        };
         loop {
             match self.conn.try_lock() {
                 Ok(conn) => return Ok(Some(conn)),
@@ -608,10 +673,11 @@ impl Blackboard {
         &'a self,
         conn: &mut Connection,
         peer: &'a str,
-        capacity: &dyn Fn() -> u32,
+        limit: LoadedCapacity<'_>,
         lease_secs: u64,
         wait: Option<&PeerWait<'_>>,
-    ) -> Result<Admission<'a>, DbError> {
+    ) -> Result<Option<Admission<'a>>, DbError> {
+        let capacity = limit.value;
         let expired = || wait.is_some_and(|wait| Instant::now() >= wait.give_up);
         let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
             // The lock wait was cut to the remaining time.
@@ -619,14 +685,14 @@ impl Blackboard {
                 if expired()
                     && err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
             {
-                return Ok(Admission::TimedOut);
+                return Ok(Some(Admission::TimedOut));
             }
             tx => tx?,
         };
         let now = Utc::now();
         let millis = now.timestamp_millis();
         if expired() || wait.is_some_and(|wait| wait.deadline <= millis) {
-            return Ok(Admission::TimedOut);
+            return Ok(Some(Admission::TimedOut));
         }
         tx.execute(
             "DELETE FROM peer_leases WHERE peer_name = ?1 AND expires_at <= ?2",
@@ -663,7 +729,7 @@ impl Blackboard {
         };
         if let Some(info) = Self::on_cooldown(&tx, peer, now)? {
             tx.commit()?;
-            return Ok(Admission::Cooldown(info));
+            return Ok(Some(Admission::Cooldown(info)));
         }
         let ahead: Vec<String> = {
             let mut stmt = tx.prepare(
@@ -682,11 +748,18 @@ impl Blackboard {
             }
         }
         let slots_in_use = Self::slots_in_use(&tx, peer, millis)?;
-        let capacity = capacity();
+        if limit
+            .check
+            .is_some_and(|source| source.changed_since_load())
+        {
+            // Dropping the transaction rolls this attempt back; the caller
+            // loads the new capacity outside the transaction and retries.
+            return Ok(None);
+        }
         if expired() {
             // Dropping the transaction rolls back this claim's queue changes;
             // the caller withdraws its entry.
-            return Ok(Admission::TimedOut);
+            return Ok(Some(Admission::TimedOut));
         }
         if slots_in_use.saturating_add(rank) >= capacity {
             let queued = tx.query_row(
@@ -695,12 +768,12 @@ impl Blackboard {
                 |row| row.get(0),
             )?;
             tx.commit()?;
-            return Ok(Admission::Busy(BusyInfo {
+            return Ok(Some(Admission::Busy(BusyInfo {
                 slots_in_use,
                 capacity,
                 queued,
                 rank,
-            }));
+            })));
         }
 
         let stamp = Uuid::new_v4().to_string();
@@ -716,12 +789,32 @@ impl Blackboard {
              VALUES (?1, 'ready', ?2)",
             params![peer, now.to_rfc3339()],
         )?;
+        let past_deadline =
+            || expired() || wait.is_some_and(|wait| wait.deadline <= Utc::now().timestamp_millis());
+        if past_deadline() {
+            // The writes took the rest of the budget; dropping the
+            // transaction rolls the lease back.
+            return Ok(Some(Admission::TimedOut));
+        }
         tx.commit()?;
-        Ok(Admission::Granted(PeerLease {
+        if past_deadline() {
+            // The commit itself crossed the deadline. Release the lease
+            // before anyone can start the adapter under it. If the release
+            // fails, the lease expires on its own.
+            let _ = conn.busy_timeout(DEFAULT_LOCK_WAIT);
+            if let Err(err) = conn.execute(
+                "DELETE FROM peer_leases WHERE peer_name = ?1 AND stamp = ?2",
+                params![peer, stamp],
+            ) {
+                tracing::warn!(%peer, %err, "Could not release a lease granted past the deadline");
+            }
+            return Ok(Some(Admission::TimedOut));
+        }
+        Ok(Some(Admission::Granted(PeerLease {
             board: self,
             peer,
             stamp,
-        }))
+        })))
     }
 
     fn slots_in_use(conn: &Connection, peer: &str, now: i64) -> Result<u32, DbError> {
@@ -1101,8 +1194,175 @@ impl Blackboard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type ConnHook = Box<dyn FnMut(&Connection)>;
+
+    thread_local! {
+        static BEFORE_LOCK_WAIT: RefCell<Option<ConnHook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs on the claiming thread just before a claim waits for the write lock.
+    pub(super) fn before_lock_wait(conn: &Connection) {
+        BEFORE_LOCK_WAIT.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(conn);
+            }
+        });
+    }
+
+    /// Register a `sleep_ms(n)` SQL function on the board's connection.
+    pub(crate) fn add_sleep_function(board: &Blackboard) {
+        board
+            .test_conn()
+            .create_scalar_function(
+                "sleep_ms",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |ctx| {
+                    let millis: i64 = ctx.get(0)?;
+                    std::thread::sleep(std::time::Duration::from_millis(millis as u64));
+                    Ok(0)
+                },
+            )
+            .unwrap();
+    }
+
+    fn leases(board: &Blackboard) -> i64 {
+        board
+            .test_conn()
+            .query_row("SELECT count(*) FROM peer_leases", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn queue_len(board: &Blackboard) -> i64 {
+        board
+            .test_conn()
+            .query_row("SELECT count(*) FROM peer_queue", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn slow_lease_write_past_the_deadline_is_rolled_back() {
+        let board = Blackboard::open_in_memory().unwrap();
+        add_sleep_function(&board);
+        board
+            .test_conn()
+            .execute_batch(
+                "CREATE TRIGGER slow_lease AFTER INSERT ON peer_leases
+                 BEGIN SELECT sleep_ms(300); END;",
+            )
+            .unwrap();
+        let wait = board.peer_wait("peer", "job-a", Utc::now().timestamp_millis() + 100);
+        // The capacity check passes at once; the lease write uses up the budget.
+        let admission = board
+            .claim_peer_within("peer", &|| 4, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+            .unwrap();
+        assert!(matches!(admission, Admission::TimedOut));
+        drop(admission);
+        drop(wait);
+        assert_eq!(leases(&board), 0);
+        assert_eq!(queue_len(&board), 0);
+    }
+
+    #[test]
+    fn commit_that_crosses_the_deadline_releases_its_lease() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let wait = board.peer_wait("peer", "job-a", Utc::now().timestamp_millis() + 100);
+        board
+            .test_conn()
+            .commit_hook(Some(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                false
+            }))
+            .unwrap();
+        let admission = board
+            .claim_peer_within("peer", &|| 4, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+            .unwrap();
+        assert!(matches!(admission, Admission::TimedOut));
+        drop(admission);
+        drop(wait);
+        board.test_conn().commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(leases(&board), 0);
+        assert_eq!(queue_len(&board), 0);
+        // Without the stall the same claim is granted.
+        let wait = board.peer_wait("peer", "job-a", far_deadline());
+        assert!(matches!(
+            board
+                .claim_peer_within("peer", &|| 4, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+                .unwrap(),
+            Admission::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn immediate_claim_gives_up_while_this_process_holds_the_connection() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _conn = board.conn.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            });
+            locked_rx.recv().unwrap();
+            let start = Instant::now();
+            let result = board.claim_peer_within(
+                "peer",
+                &|| 1,
+                60,
+                None,
+                std::time::Duration::from_millis(200),
+            );
+            let elapsed = start.elapsed();
+            assert!(matches!(
+                result,
+                Err(DbError::Sqlite(ref err))
+                    if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+            ));
+            assert!(
+                elapsed < std::time::Duration::from_millis(700),
+                "{elapsed:?}"
+            );
+            holder.join().unwrap();
+        });
+        assert_eq!(leases(&board), 0);
+    }
+
+    #[test]
+    fn queue_withdrawal_does_not_wait_for_a_held_connection() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let wait = board.peer_wait("peer", "job-a", far_deadline());
+        let _running = match board.claim_peer("peer", 1, 60, None).unwrap() {
+            Admission::Granted(lease) => lease,
+            _ => panic!("expected lease"),
+        };
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&wait)).unwrap(),
+            Admission::Busy(_)
+        ));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _conn = board.conn.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            });
+            locked_rx.recv().unwrap();
+            let start = Instant::now();
+            drop(wait);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(700),
+                "{elapsed:?}"
+            );
+            holder.join().unwrap();
+        });
+        // The entry stays until its deadline or until its worker is gone.
+        assert_eq!(queue_len(&board), 1);
+    }
 
     #[test]
     fn expired_busy_lease_can_be_reclaimed() {
@@ -1464,7 +1724,30 @@ mod tests {
     }
 
     /// Hold another connection's write lock on `path` until `release` fires.
-    fn hold_write_lock(path: &Path) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    /// On this thread, report through `busy` whether each claim met a held
+    /// write lock right before it starts waiting for it.
+    pub(crate) fn report_lock_wait(busy: std::sync::mpsc::Sender<bool>) {
+        BEFORE_LOCK_WAIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |conn: &Connection| {
+                conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let held = conn.execute_batch("BEGIN IMMEDIATE").is_err();
+                if !held {
+                    conn.execute_batch("ROLLBACK").unwrap();
+                }
+                let _ = busy.send(held);
+            }));
+        });
+    }
+
+    pub(crate) fn stop_reporting_lock_wait() {
+        BEFORE_LOCK_WAIT.with(|hook| hook.borrow_mut().take());
+    }
+
+    /// Hold the write lock of the DB at `path` from another connection until
+    /// the returned sender is used.
+    pub(crate) fn hold_write_lock(
+        path: &Path,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let path = path.to_owned();
@@ -1479,34 +1762,135 @@ mod tests {
         (release_tx, holder)
     }
 
+    /// A capacity that tests change while a claim waits for the write lock.
+    struct Changing {
+        now: std::sync::atomic::AtomicU32,
+        loaded: std::sync::atomic::AtomicU32,
+        loads: std::sync::atomic::AtomicU32,
+    }
+
+    impl CapacitySource for Changing {
+        fn load(&self) -> u32 {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.loads.fetch_add(1, SeqCst);
+            let now = self.now.load(SeqCst);
+            self.loaded.store(now, SeqCst);
+            now
+        }
+
+        fn changed_since_load(&self) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.now.load(SeqCst) != self.loaded.load(SeqCst)
+        }
+    }
+
     #[test]
-    fn capacity_is_read_after_the_write_lock_is_acquired() {
+    fn capacity_lowered_during_the_lock_wait_is_reloaded() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
         let root = tempfile_dir();
         let path = root.join("state.db");
         let board = Blackboard::open(&path).unwrap();
         let Admission::Granted(_running) = board.claim_peer("peer", 3, 60, None).unwrap() else {
             panic!("expected lease")
         };
-        let capacity = std::sync::atomic::AtomicU32::new(3);
+        let capacity = Changing {
+            now: AtomicU32::new(3),
+            loaded: AtomicU32::new(0),
+            loads: AtomicU32::new(0),
+        };
         let (release, holder) = hold_write_lock(&path);
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let claim = scope.spawn(|| {
-                let read = || capacity.load(std::sync::atomic::Ordering::SeqCst);
-                matches!(
-                    board
-                        .claim_peer_within("peer", &read, 60, None, DEFAULT_LOCK_WAIT)
-                        .unwrap(),
-                    Admission::Busy(BusyInfo { capacity: 1, .. })
-                )
+                report_lock_wait(busy_tx);
+                let admission = board
+                    .claim_peer_within("peer", &capacity, 60, None, DEFAULT_LOCK_WAIT)
+                    .unwrap();
+                stop_reporting_lock_wait();
+                matches!(admission, Admission::Busy(BusyInfo { capacity: 1, .. }))
             });
-            // The claim is now blocked on the write lock; lower the limit.
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            capacity.store(1, std::sync::atomic::Ordering::SeqCst);
+            // Lower the limit only once the claim is waiting for the lock.
+            assert!(
+                busy_rx.recv().unwrap(),
+                "the claim did not meet the held write lock"
+            );
+            capacity.now.store(1, SeqCst);
             release.send(()).unwrap();
             assert!(claim.join().unwrap(), "claim used the stale capacity");
         });
         holder.join().unwrap();
+        // Loaded once before the lock wait and once more after the change.
+        assert_eq!(capacity.loads.load(SeqCst), 2);
         assert_eq!(board.list_peer_states().unwrap()[0].slots_in_use, 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_capacity_that_keeps_changing_is_reloaded_a_bounded_number_of_times() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        struct Flapping(AtomicU32);
+        impl CapacitySource for Flapping {
+            fn load(&self) -> u32 {
+                self.0.fetch_add(1, SeqCst);
+                2
+            }
+            fn changed_since_load(&self) -> bool {
+                true
+            }
+        }
+        let board = Blackboard::open_in_memory().unwrap();
+        let capacity = Flapping(AtomicU32::new(0));
+        assert!(matches!(
+            board
+                .claim_peer_within("peer", &capacity, 60, None, DEFAULT_LOCK_WAIT)
+                .unwrap(),
+            Admission::Granted(_)
+        ));
+        assert_eq!(capacity.0.load(SeqCst), CAPACITY_RELOADS + 1);
+    }
+
+    #[test]
+    fn slow_capacity_load_holds_neither_the_connection_nor_the_writer() {
+        let root = tempfile_dir();
+        let path = root.join("state.db");
+        let board = Blackboard::open(&path).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let resume_rx = Mutex::new(resume_rx);
+        let stalled = move || {
+            let _ = entered_tx.send(());
+            resume_rx.lock().unwrap().recv().unwrap();
+            2
+        };
+        std::thread::scope(|scope| {
+            let claim = scope.spawn(|| {
+                let wait = board.peer_wait("peer", "job-a", far_deadline());
+                let admission = board
+                    .claim_peer_within("peer", &stalled, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+                    .unwrap();
+                matches!(admission, Admission::Granted(_))
+            });
+            entered_rx.recv().unwrap();
+            // While the load is stalled another process can take the writer
+            // without waiting, ...
+            let other = Connection::open(&path).unwrap();
+            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+            other
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO peer_health (peer_name, health, updated_at)
+                     VALUES ('other', 'ready', '2026-01-01T00:00:00Z');
+                     COMMIT;",
+                )
+                .unwrap();
+            // ... and this process can claim another peer.
+            let Admission::Granted(lease) = board.claim_peer("other", 1, 60, None).unwrap() else {
+                panic!("expected lease on the other peer")
+            };
+            drop(lease);
+            resume_tx.send(()).unwrap();
+            assert!(claim.join().unwrap(), "claim not granted after the load");
+        });
         std::fs::remove_dir_all(&root).unwrap();
     }
 

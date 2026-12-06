@@ -41,8 +41,13 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   250 ms for the SQLite write lock, so a queued job honours its deadline and
   cancellation under lock contention, and a wait for a cooldown wakes at the
   cooldown end.
-- Admission re-reads the capacity after acquiring the SQLite write lock, so a
-  limit lowered while a claim waited for the lock is honoured.
+- Admission reads and parses the config before it takes the DB connection
+  or the SQLite write lock. Inside the write transaction it only stats the
+  config path, and when the file changed while the claim waited, it rolls
+  back, reloads and retries, so a lowered limit is honoured. A slow or
+  stalled config read no longer blocks other writers. A config path that
+  resolves to a FIFO or another non-regular file is a reload failure and
+  keeps the last good value.
 - A job whose queue entry for an earlier peer survived a failed withdrawal
   gets a fresh ticket on the next peer instead of overtaking its waiters.
 - The live capacity follows a retargeted config symlink and a file replaced
@@ -52,7 +57,14 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   claim without a queue entry no longer waits for the lock past its budget.
 - `octo reset` clears timeout strikes and peer health in one transaction.
 - Timeout strikes recorded before another health update (for example a
-  success or reset by an older binary on a shared DB) are discarded.
+  reset by an older binary on a shared DB) are discarded. This is best
+  effort; upgrades require a stop and switch, and old and new binaries on
+  one DB are not supported (see `docs/native-agents.md`).
+- A queued claim whose lease write or commit crosses its queue deadline
+  rolls back or releases the lease and never starts the adapter.
+- A claim without a queue entry bounds its wait for this process's DB
+  connection by its lock wait, and withdrawing a queue entry waits at most
+  250 ms for the connection; a leftover entry expires or is pruned.
 - `mesh_status` returns `last_error` as `null`; it held another job's
   adapter output.
 - `octomesh.toml.example` sets `queue_timeout_secs = 1800`, matching the new

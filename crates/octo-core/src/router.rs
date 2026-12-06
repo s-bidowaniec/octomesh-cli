@@ -1,6 +1,7 @@
 use crate::config::MeshConfig;
 use crate::db::{
-    Admission, Blackboard, BusyInfo, CooldownInfo, DbError, PeerHealth, PeerLease, TaskHistoryRow,
+    Admission, Blackboard, BusyInfo, CapacitySource, CooldownInfo, DbError, PeerHealth, PeerLease,
+    TaskHistoryRow,
 };
 use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
 use serde::{Deserialize, Serialize};
@@ -263,6 +264,99 @@ struct LiveCaps {
     warned: bool,
 }
 
+/// Identity of what the config path resolves to: the file, its size, and
+/// its modification and change times. A retargeted symlink, a replaced file
+/// or an in-place write changes it even when the size and the modification
+/// time are restored, because the inode or the change time differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    id: (u64, u64, i64, i64, i64, i64),
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            #[cfg(unix)]
+            id: (
+                meta.dev(),
+                meta.ino(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    /// Stamp of what `path` resolves to now. This only stats the path, so it
+    /// does not block on a FIFO or another special file.
+    fn of_path(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().map(|meta| Self::of(&meta))
+    }
+}
+
+/// Read the config file without blocking on a FIFO or another special file,
+/// which counts as a read failure. Returns the stamp of the opened file even
+/// when reading it fails.
+fn read_config_file(path: &Path) -> (Option<FileStamp>, std::io::Result<Vec<u8>>) {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) => return (FileStamp::of_path(path), Err(err)),
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => return (None, Err(err)),
+    };
+    let stamp = Some(FileStamp::of(&meta));
+    if !meta.is_file() {
+        let err = std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+        return (stamp, Err(err));
+    }
+    let mut content = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let read = file.read_to_end(&mut content).map(|_| content);
+    (stamp, read)
+}
+
+/// A peer's live `max_concurrent` for one claim. The config is read before
+/// the claim takes the DB connection; inside the write transaction the claim
+/// only stats the config path and retries when it changed.
+struct LiveCapacity<'r> {
+    router: &'r MeshRouter,
+    peer: &'r str,
+    stamp: std::cell::RefCell<Option<FileStamp>>,
+}
+
+impl CapacitySource for LiveCapacity<'_> {
+    fn load(&self) -> u32 {
+        let (capacity, stamp) = self.router.load_capacity(self.peer);
+        *self.stamp.borrow_mut() = stamp;
+        capacity
+    }
+
+    fn changed_since_load(&self) -> bool {
+        self.router
+            .config
+            .source_path
+            .as_deref()
+            .is_some_and(|path| FileStamp::of_path(path) != *self.stamp.borrow())
+    }
+}
+
 pub struct AgentRun<'a> {
     pub job_id: &'a str,
     pub directory: &'a Path,
@@ -332,17 +426,36 @@ impl MeshRouter {
     /// so a retargeted symlink or a replaced file is seen even when the size
     /// and modification time match. It is parsed again only when its content
     /// changes. Raising a limit admits queued jobs at once; lowering it stops
-    /// further admissions. If the file cannot be read or parsed, the last
-    /// good value is kept.
+    /// further admissions. If the file cannot be read or parsed, or the path
+    /// resolves to something other than a regular file, the last good value
+    /// is kept.
     pub fn capacity(&self, peer: &str) -> u32 {
+        self.load_capacity(peer).0
+    }
+
+    /// The capacity source admission claims use.
+    fn live_capacity<'r>(&'r self, peer: &'r str) -> LiveCapacity<'r> {
+        LiveCapacity {
+            router: self,
+            peer,
+            stamp: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Current `max_concurrent` for `peer` and the stamp of the config file
+    /// it was read from.
+    fn load_capacity(&self, peer: &str) -> (u32, Option<FileStamp>) {
         let fallback = self.config.max_concurrent_for_peer(peer);
         let Some(path) = &self.config.source_path else {
-            return fallback;
+            return (fallback, None);
         };
+        // Read without holding the cache lock, so a slow read delays only
+        // this caller.
+        let (stamp, read) = read_config_file(path);
         let Ok(mut live) = self.live.lock() else {
-            return fallback;
+            return (fallback, stamp);
         };
-        match std::fs::read(path) {
+        match read {
             Ok(content) => {
                 if live.content.as_deref() != Some(content.as_slice()) {
                     let parsed = std::str::from_utf8(&content).ok().map(MeshConfig::parse);
@@ -371,7 +484,7 @@ impl MeshRouter {
             }
             Err(_) => {}
         }
-        live.caps.get(peer).copied().unwrap_or(fallback)
+        (live.caps.get(peer).copied().unwrap_or(fallback), stamp)
     }
 
     pub fn with_callback_env(mut self, env: HashMap<String, String>) -> Self {
@@ -499,7 +612,7 @@ impl MeshRouter {
             return self.claim_once(peer, lease_secs, run.as_deref()).await;
         };
         let run = run.expect("queued admission has a job");
-        let capacity = || self.capacity(peer);
+        let capacity = self.live_capacity(peer);
         let wait = self.board.peer_wait(peer, run.job_id, deadline);
         // The stored deadline is wall-clock time shared with other processes;
         // this process measures its own wait on the monotonic clock.
@@ -588,7 +701,7 @@ impl MeshRouter {
         lease_secs: u64,
         run: Option<&AgentRun<'_>>,
     ) -> Result<Admission<'a>, MeshError> {
-        let capacity = || self.capacity(peer);
+        let capacity = self.live_capacity(peer);
         let give_up = Instant::now() + IMMEDIATE_CLAIM_BUDGET;
         let mut delay = POLL_MIN;
         loop {
@@ -1396,6 +1509,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_write_past_the_queue_budget_never_starts_the_adapter() {
+        let dir = std::env::temp_dir().join(format!("octo-late-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), b"").unwrap();
+        let config: MeshConfig = toml::from_str(
+            "adapter_runner = [\"true\"]\nqueue_timeout_secs = 1\n[peers.peer]\nadapter = \"mock\"\n",
+        )
+        .unwrap();
+        let board = Blackboard::open(dir.join("state.db")).unwrap();
+        crate::db::tests::add_sleep_function(&board);
+        // Stall the lease write, after the capacity check, past the budget.
+        board
+            .test_conn()
+            .execute_batch(
+                "CREATE TRIGGER slow_lease AFTER INSERT ON peer_leases
+                 BEGIN SELECT sleep_ms(1500); END;",
+            )
+            .unwrap();
+        let router = MeshRouter::new(config, board, ".");
+        let job_id = Uuid::new_v4().to_string();
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let mut set_running = |running: bool| {
+            if running {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok::<(), MeshError>(())
+        };
+        let run = AgentRun {
+            job_id: &job_id,
+            directory: &dir,
+            set_running: &mut set_running,
+        };
+        let req = RouteRequest {
+            target: "peer".into(),
+            prompt: "hello".into(),
+            caller: String::new(),
+            depth: 0,
+            include_diff: false,
+            readonly: false,
+            mode: RequestMode::Agent,
+            working_dir: Some(dir.clone()),
+        };
+        let result = router.route_agent(req, run).await;
+        assert!(
+            matches!(result, Err(MeshError::QueueTimeout { .. })),
+            "{result:?}"
+        );
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(!events.contains("\"started\""), "{events}");
+        let leases: i64 = router
+            .board
+            .test_conn()
+            .query_row("SELECT count(*) FROM peer_leases", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(leases, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_admission_and_withdrawal_are_bounded_while_the_connection_is_held() {
+        let (router, dir) = file_router();
+        let board = router.board.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _conn = board.test_conn();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(2500));
+        });
+        locked_rx.recv().unwrap();
+        let job_id = Uuid::new_v4().to_string();
+        let mut set_running = |_: bool| Ok::<(), MeshError>(());
+        let mut run = AgentRun {
+            job_id: &job_id,
+            directory: &dir,
+            set_running: &mut set_running,
+        };
+        let start = Instant::now();
+        // `admit` returns only after its queue guard has been dropped.
+        let admission = router
+            .admit(
+                "peer",
+                60,
+                Some(&mut run),
+                Some(deadline_in(Duration::from_millis(300))),
+                true,
+            )
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(matches!(admission, Admission::TimedOut));
+        // The budget plus one bounded withdrawal attempt.
+        assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
+        holder.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn immediate_claim_gives_up_on_lock_contention_within_its_budget() {
         let (router, dir) = file_router();
         let (release, holder) = hold_write_lock(&dir.join("state.db"));
@@ -1447,7 +1658,7 @@ mod tests {
     /// Lowering the capacity through a config swap must stop admissions while
     /// a slot is still occupied.
     fn assert_lowered_capacity_blocks_claims(router: &MeshRouter, lower: impl FnOnce()) {
-        let capacity = || router.capacity("peer");
+        let capacity = router.live_capacity("peer");
         let claim = || {
             router
                 .board
@@ -1518,6 +1729,122 @@ mod tests {
             let after = std::fs::metadata(&path).unwrap();
             assert_eq!(after.len(), before.len());
             assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Replace the file at `path` with `content` in place, keeping its size
+    /// and modification time.
+    fn rewrite_keeping_size_and_mtime(path: &Path, content: String) {
+        let before = std::fs::metadata(path).unwrap();
+        std::fs::write(path, content).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), before.len());
+    }
+
+    /// The claim reads the config before it waits for the write lock and
+    /// only stats it inside the transaction; a swap during the wait is still
+    /// caught and reloaded outside the transaction.
+    #[test]
+    fn config_swapped_during_the_lock_wait_is_reloaded_before_admission() {
+        let dir = std::env::temp_dir().join(format!("octo-live-wait-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("octomesh.toml");
+        std::fs::write(&path, capped_config(3)).unwrap();
+        let config = MeshConfig::load_from_path(&path).unwrap();
+        let router = MeshRouter::new(config, Blackboard::open(dir.join("state.db")).unwrap(), ".");
+        let capacity = router.live_capacity("peer");
+        let Admission::Granted(_running) = router
+            .board
+            .claim_peer_within("peer", &capacity, 60, None, CLAIM_LOCK_WAIT)
+            .unwrap()
+        else {
+            panic!("expected lease")
+        };
+        let (release, holder) = hold_write_lock(&dir.join("state.db"));
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let claim = scope.spawn(|| {
+                crate::db::tests::report_lock_wait(busy_tx);
+                let capacity = router.live_capacity("peer");
+                let admission = router
+                    .board
+                    .claim_peer_within("peer", &capacity, 60, None, Duration::from_secs(5))
+                    .unwrap();
+                crate::db::tests::stop_reporting_lock_wait();
+                matches!(
+                    admission,
+                    Admission::Busy(BusyInfo {
+                        slots_in_use: 1,
+                        capacity: 1,
+                        ..
+                    })
+                )
+            });
+            assert!(
+                busy_rx.recv().unwrap(),
+                "the claim did not meet the held write lock"
+            );
+            rewrite_keeping_size_and_mtime(&path, capped_config(1));
+            release.send(()).unwrap();
+            assert!(claim.join().unwrap(), "claim used the stale capacity");
+        });
+        holder.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A config path that turns into a FIFO is a reload failure. Neither the
+    /// capacity read nor a claim blocks on it, and the last value is kept.
+    #[cfg(unix)]
+    #[test]
+    fn config_replaced_by_a_fifo_keeps_the_last_capacity_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("octo-live-fifo-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("octomesh.toml");
+        std::fs::write(&path, capped_config(2)).unwrap();
+        let config = MeshConfig::load_from_path(&path).unwrap();
+        let router = MeshRouter::new(config, Blackboard::open(dir.join("state.db")).unwrap(), ".");
+        assert_eq!(router.capacity("peer"), 2);
+        std::fs::remove_file(&path).unwrap();
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let capacity = router.live_capacity("peer");
+                let claim = || {
+                    router
+                        .board
+                        .claim_peer_within("peer", &capacity, 60, None, CLAIM_LOCK_WAIT)
+                        .unwrap()
+                };
+                let first = claim();
+                let second = claim();
+                let third = claim();
+                let busy_at_two = matches!(third, Admission::Busy(BusyInfo { capacity: 2, .. }));
+                let granted = matches!(
+                    (&first, &second),
+                    (Admission::Granted(_), Admission::Granted(_))
+                );
+                let _ = done_tx.send((router.capacity("peer"), granted, busy_at_two));
+            });
+            let Ok(outcome) = done_rx.recv_timeout(Duration::from_secs(5)) else {
+                // Unblock the reader stuck on the FIFO and put a regular file
+                // in its place for later reads, then fail.
+                let writer = std::fs::OpenOptions::new().write(true).open(&path);
+                let staged = dir.join("staged.toml");
+                std::fs::write(&staged, capped_config(2)).unwrap();
+                std::fs::rename(&staged, &path).unwrap();
+                drop(writer);
+                panic!("reading the config blocked on a FIFO");
+            };
+            assert_eq!(outcome, (2, true, true));
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }
