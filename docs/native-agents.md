@@ -80,10 +80,32 @@ A cooled-down peer is skipped when a later candidate exists. On the last
 candidate, an agent job waits out a cooldown that ends within its queue
 budget (event `cooldown_wait`); a longer cooldown, or an unhealthy peer
 without an expiry, fails the job at once. The attempt detail then names the
-cooldown end and the stored error. A rate-limit error that carries a reset
+cooldown end and the peer's health state, for example
+`Peer on cooldown until <time> (rate_limited)`. The error that started the
+cooldown came from another job, so it stays in that job's own result and in
+`octo status`; it is never copied into another job's result or logs.
+A rate-limit error that carries a reset
 hint such as `Resets in 4m59s` extends the cooldown to that time, capped at
-seven days. An agent-mode timeout does not start a cooldown; a quick-mode
-timeout still does.
+seven days. When several jobs on one peer fail at once, the cooldown that
+ends last is kept, together with its error, and an auth failure takes
+precedence over a rate limit.
+A single agent-mode timeout does not start a cooldown, because one slow
+run says nothing about the peer. After three consecutive agent-mode
+timeouts on a peer (across jobs, with no other outcome in between) the peer
+is rate limited for its `cooldown_secs`, and the count starts again. A
+quick-mode timeout still starts a cooldown at once.
+
+Admission waits at most 250 ms for another process's SQLite write lock per
+claim and then retries. A queued job never waits past its queue budget for
+the lock, and cancellation is checked between claims. A claim without a
+queue entry retries lock contention for at most 5 seconds.
+
+### Queue timeout default
+
+The default `queue_timeout_secs` is 1800 seconds (it was 300). A config
+that does not set it now lets an agent job wait up to 30 minutes for a slot
+or a short cooldown before it fails with a queue timeout. Set
+`queue_timeout_secs = 300` to keep the old limit.
 `octo status` and `mesh_status` show each peer's occupied slots,
 configured capacity, and current queue length.
 
@@ -91,6 +113,8 @@ configured capacity, and current queue length.
 
 The first open with the new binary automatically migrates the SQLite
 schema to version 2. Existing cooldowns and history are preserved.
+The `peer_timeouts` table, which counts consecutive agent-mode timeouts,
+is created on open when missing; older binaries ignore it.
 Active legacy reservations count as occupied slots until their original
 deadline. Drain old workers and restart long-lived MCP servers before
 switching binaries so all processes sharing the DB use the same lease
@@ -100,8 +124,9 @@ tables. Back up the DB before upgrading. Restore that backup for a rollback.
 
 - Agent mode skips D-Bus peers. HTTP 5xx responses (including 504 Gateway
   Timeout) and overload from native CLI adapters retry on the same peer
-  up to twice, with 250 ms and 500 ms delays and no cooldown. Execution
-  timeouts, auth failures, and rate limits start a peer cooldown and
+  up to twice, with 250 ms and 500 ms delays and no cooldown. Quick-mode
+  execution timeouts, repeated agent-mode timeouts (see above), auth
+  failures, and rate limits start a peer cooldown and
   proceed to failover. After retries are exhausted or a peer returns
   another error, role routing tries the next eligible peer. Any edits
   from an earlier attempt remain in the working directory when a request

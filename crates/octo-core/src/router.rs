@@ -138,10 +138,6 @@ fn rate_limit_cooldown(configured: u64, error: &str) -> u64 {
     })
 }
 
-fn first_line(text: &str) -> &str {
-    text.lines().next().unwrap_or_default()
-}
-
 fn busy_detail(info: &BusyInfo) -> String {
     format!(
         "Peer busy (slots {}/{}, queued {})",
@@ -149,15 +145,16 @@ fn busy_detail(info: &BusyInfo) -> String {
     )
 }
 
+/// Attempt detail for a peer skipped because of its health state.
+///
+/// Only the typed health state is named. The peer's stored error comes from
+/// another job and may hold that job's paths, prompt text or credentials.
 fn cooldown_detail(info: &CooldownInfo) -> String {
-    let until = info.until.map_or_else(
-        || "Peer unavailable until reset".to_owned(),
-        |until| format!("Peer on cooldown until {}", until.to_rfc3339()),
-    );
-    match info.last_error.as_deref().map(first_line) {
-        Some(error) if !error.is_empty() => format!("{until}: {error}"),
-        _ => until,
-    }
+    let health = info.health.as_str();
+    info.until.map_or_else(
+        || format!("Peer unavailable until reset ({health})"),
+        |until| format!("Peer on cooldown until {} ({health})", until.to_rfc3339()),
+    )
 }
 
 /// SQLite reports lock contention between processes; the claim can be retried.
@@ -177,8 +174,30 @@ fn jittered(base: Duration) -> Duration {
     base * (750 + spread as u32) / 1000
 }
 
+/// Sleep for `duration`, returning early with `Cancelled` if the job is cancelled.
+async fn sleep_unless_cancelled(
+    run: Option<&AgentRun<'_>>,
+    duration: Duration,
+) -> Result<(), MeshError> {
+    let Some(run) = run else {
+        tokio::time::sleep(duration).await;
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        _ = run.wait_for_cancel() => Err(MeshError::Cancelled),
+        _ = tokio::time::sleep(duration) => Ok(()),
+    }
+}
+
 const POLL_MIN: Duration = Duration::from_millis(100);
 const POLL_MAX: Duration = Duration::from_secs(1);
+/// Longest wait for another process's SQLite write lock in one claim.
+const CLAIM_LOCK_WAIT: Duration = Duration::from_millis(250);
+/// Total time a single (non-queued) claim retries SQLite lock contention.
+const IMMEDIATE_CLAIM_BUDGET: Duration = Duration::from_secs(5);
+/// Consecutive agent-mode timeouts on a peer that start its cooldown.
+const AGENT_TIMEOUT_STRIKES: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerAttempt {
@@ -472,26 +491,16 @@ impl MeshRouter {
         deadline: Option<i64>,
         wait_cooldown: bool,
     ) -> Result<Admission<'a>, MeshError> {
-        let (Some(run), Some(deadline)) = (run, deadline) else {
-            let mut delay = POLL_MIN;
-            for _ in 0..3 {
-                match self
-                    .board
-                    .claim_peer(peer, self.capacity(peer), lease_secs, None)
-                {
-                    Err(err) if is_contention(&err) => {
-                        warn!(%peer, "State DB busy during claim; retrying");
-                        tokio::time::sleep(jittered(delay)).await;
-                        delay = (delay * 2).min(POLL_MAX);
-                    }
-                    result => return Ok(result?),
-                }
-            }
-            return Ok(self
-                .board
-                .claim_peer(peer, self.capacity(peer), lease_secs, None)?);
+        let Some(deadline) = deadline.filter(|_| run.is_some()) else {
+            return self.claim_once(peer, lease_secs, run.as_deref()).await;
         };
+        let run = run.expect("queued admission has a job");
+        let capacity = || self.capacity(peer);
         let wait = self.board.peer_wait(peer, run.job_id, deadline);
+        // The stored deadline is wall-clock time shared with other processes;
+        // this process measures its own wait on the monotonic clock.
+        let budget = deadline - chrono::Utc::now().timestamp_millis();
+        let give_up = Instant::now() + Duration::from_millis(u64::try_from(budget).unwrap_or(0));
         let mut queued = false;
         let mut delay = POLL_MIN;
         let mut last_rank = None;
@@ -500,15 +509,21 @@ impl MeshRouter {
             if run.cancelled() {
                 return Err(MeshError::Cancelled);
             }
-            let claim = self
-                .board
-                .claim_peer(peer, self.capacity(peer), lease_secs, Some(&wait));
+            let left = give_up.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                run.log(peer, "queue_timeout");
+                return Ok(Admission::TimedOut);
+            }
+            let claim = self.board.claim_peer_within(
+                peer,
+                &capacity,
+                lease_secs,
+                Some(&wait),
+                CLAIM_LOCK_WAIT.min(left),
+            );
+            let mut cooldown_left = None;
             match claim {
                 Err(err) if is_contention(&err) => {
-                    if chrono::Utc::now().timestamp_millis() >= deadline {
-                        run.log(peer, "queue_timeout");
-                        return Ok(Admission::TimedOut);
-                    }
                     warn!(%peer, job_id = %run.job_id, "State DB busy during claim; retrying");
                 }
                 Err(err) => return Err(err.into()),
@@ -541,6 +556,10 @@ impl MeshRouter {
                             &format!("cooldown_wait until={}", until.unwrap_or_default()),
                         );
                     }
+                    cooldown_left = info.until.map(|until| {
+                        (until - chrono::Utc::now()).to_std().unwrap_or_default()
+                            + Duration::from_millis(5)
+                    });
                 }
                 Ok(Admission::TimedOut) => {
                     run.log(peer, "queue_timeout");
@@ -548,8 +567,42 @@ impl MeshRouter {
                 }
                 Ok(admission) => return Ok(admission),
             }
-            tokio::time::sleep(jittered(delay)).await;
+            let mut pause = jittered(delay).min(give_up.saturating_duration_since(Instant::now()));
+            if let Some(cooldown_left) = cooldown_left {
+                pause = pause.min(cooldown_left);
+            }
+            sleep_unless_cancelled(Some(&*run), pause).await?;
             delay = (delay * 3 / 2).min(POLL_MAX);
+        }
+    }
+
+    /// A single claim without a queue entry. SQLite lock contention is
+    /// retried with short lock waits for at most `IMMEDIATE_CLAIM_BUDGET`.
+    async fn claim_once<'a>(
+        &'a self,
+        peer: &'a str,
+        lease_secs: u64,
+        run: Option<&AgentRun<'_>>,
+    ) -> Result<Admission<'a>, MeshError> {
+        let capacity = || self.capacity(peer);
+        let give_up = Instant::now() + IMMEDIATE_CLAIM_BUDGET;
+        let mut delay = POLL_MIN;
+        loop {
+            match self
+                .board
+                .claim_peer_within(peer, &capacity, lease_secs, None, CLAIM_LOCK_WAIT)
+            {
+                Err(err) if is_contention(&err) && Instant::now() < give_up => {
+                    warn!(%peer, "State DB busy during claim; retrying");
+                }
+                result => return Ok(result?),
+            }
+            if run.is_some_and(AgentRun::cancelled) {
+                return Err(MeshError::Cancelled);
+            }
+            let pause = jittered(delay).min(give_up.saturating_duration_since(Instant::now()));
+            sleep_unless_cancelled(run, pause).await?;
+            delay = (delay * 2).min(POLL_MAX);
         }
     }
 
@@ -816,7 +869,23 @@ impl MeshRouter {
                         let retryable = adapter_resp.status.is_transient()
                             && peer_cfg.adapter != "dbus"
                             && retry < MAX_RETRIES;
-                        if !retryable {
+                        if !retryable
+                            && mode == RequestMode::Agent
+                            && adapter_resp.status == AdapterErrorCode::Timeout
+                        {
+                            let cooled = lease.finish_agent_timeout(
+                                AGENT_TIMEOUT_STRIKES,
+                                self.config.cooldown_for_peer(&peer_name),
+                                Some(&err_msg),
+                            )?;
+                            if cooled {
+                                warn!(
+                                    peer = %peer_name,
+                                    strikes = AGENT_TIMEOUT_STRIKES,
+                                    "Repeated agent timeouts; peer on cooldown"
+                                );
+                            }
+                        } else if !retryable {
                             let (health, cooldown_secs) = self.failure_health(
                                 &peer_name,
                                 mode,
@@ -875,8 +944,10 @@ impl MeshRouter {
 
     /// Health and cooldown recorded after a final adapter failure.
     ///
-    /// A slow agent run says nothing about quota, so an agent-mode timeout
-    /// keeps the peer ready. A rate limit honours a reset hint in the error.
+    /// A slow agent run says nothing about quota, so a single agent-mode
+    /// timeout keeps the peer ready; `PeerLease::finish_agent_timeout` cools
+    /// the peer down after `AGENT_TIMEOUT_STRIKES` consecutive ones. A rate
+    /// limit honours a reset hint in the error.
     fn failure_health(
         &self,
         peer: &str,
@@ -1164,19 +1235,176 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_detail_names_the_until_time_and_first_error_line() {
+    fn cooldown_detail_names_the_until_time_and_typed_reason() {
         let until = chrono::Utc::now();
         let detail = cooldown_detail(&CooldownInfo {
             until: Some(until),
-            last_error: Some("quota exhausted\nmore".into()),
+            health: PeerHealth::RateLimited,
         });
         assert_eq!(
             detail,
             format!(
-                "Peer on cooldown until {}: quota exhausted",
+                "Peer on cooldown until {} (rate_limited)",
                 until.to_rfc3339()
             )
         );
+        assert_eq!(
+            cooldown_detail(&CooldownInfo {
+                until: None,
+                health: PeerHealth::Dead,
+            }),
+            "Peer unavailable until reset (dead)"
+        );
+    }
+
+    fn file_router() -> (MeshRouter, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("octo-admit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config: MeshConfig =
+            toml::from_str("adapter_runner = [\"true\"]\n[peers.peer]\nadapter = \"mock\"\n")
+                .unwrap();
+        let board = Blackboard::open(dir.join("state.db")).unwrap();
+        (MeshRouter::new(config, board, "."), dir)
+    }
+
+    /// Hold the state DB's write lock from another connection until released.
+    fn hold_write_lock(path: &Path) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let path = path.to_owned();
+        let holder = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        locked_rx.recv().unwrap();
+        (release_tx, holder)
+    }
+
+    fn deadline_in(duration: Duration) -> i64 {
+        chrono::Utc::now().timestamp_millis() + duration.as_millis() as i64
+    }
+
+    #[tokio::test]
+    async fn queued_admission_honours_its_deadline_under_a_held_write_lock() {
+        let (router, dir) = file_router();
+        let (release, holder) = hold_write_lock(&dir.join("state.db"));
+        let job_id = Uuid::new_v4().to_string();
+        let mut set_running = |_: bool| Ok::<(), MeshError>(());
+        let mut run = AgentRun {
+            job_id: &job_id,
+            directory: &dir,
+            set_running: &mut set_running,
+        };
+        let start = Instant::now();
+        let admission = router
+            .admit(
+                "peer",
+                60,
+                Some(&mut run),
+                Some(deadline_in(Duration::from_secs(1))),
+                true,
+            )
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(matches!(admission, Admission::TimedOut));
+        // Budget plus one bounded lock wait each for the last claim and the
+        // queue withdrawal; previously each could block for five seconds.
+        assert!(elapsed < Duration::from_millis(1800), "{elapsed:?}");
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_admission_sees_cancellation_under_a_held_write_lock() {
+        let (router, dir) = file_router();
+        let (release, holder) = hold_write_lock(&dir.join("state.db"));
+        let job_id = Uuid::new_v4().to_string();
+        let mut set_running = |_: bool| Ok::<(), MeshError>(());
+        let mut run = AgentRun {
+            job_id: &job_id,
+            directory: &dir,
+            set_running: &mut set_running,
+        };
+        let cancel = dir.join("cancel");
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(cancel, b"").unwrap();
+        });
+        let start = Instant::now();
+        let result = router
+            .admit(
+                "peer",
+                60,
+                Some(&mut run),
+                Some(deadline_in(Duration::from_secs(30))),
+                true,
+            )
+            .await;
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(MeshError::Cancelled)));
+        assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+        canceller.await.unwrap();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cooldown_wait_wakes_at_the_cooldown_end() {
+        let (router, dir) = file_router();
+        router
+            .board
+            .set_peer_health("peer", PeerHealth::RateLimited, Some(1), None)
+            .unwrap();
+        let job_id = Uuid::new_v4().to_string();
+        let mut set_running = |_: bool| Ok::<(), MeshError>(());
+        let mut run = AgentRun {
+            job_id: &job_id,
+            directory: &dir,
+            set_running: &mut set_running,
+        };
+        let start = Instant::now();
+        let admission = router
+            .admit(
+                "peer",
+                60,
+                Some(&mut run),
+                Some(deadline_in(Duration::from_secs(30))),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(admission, Admission::Granted(_)));
+        // The backoff would reach 1.25 s by then; the wait is capped at the end.
+        assert!(
+            start.elapsed() < Duration::from_millis(1400),
+            "{:?}",
+            start.elapsed()
+        );
+        drop(admission);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn immediate_claim_gives_up_on_lock_contention_within_its_budget() {
+        let (router, dir) = file_router();
+        let (release, holder) = hold_write_lock(&dir.join("state.db"));
+        let start = Instant::now();
+        let result = router.admit("peer", 60, None, None, false).await;
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(MeshError::Db(_))));
+        assert!(
+            elapsed < IMMEDIATE_CLAIM_BUDGET + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

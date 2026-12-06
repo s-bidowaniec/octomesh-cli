@@ -22,14 +22,28 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   `failover_when_busy` claims use spare slots beyond the queue.
 - A queued job on the last candidate waits out a cooldown that ends within its
   queue budget instead of failing at once. Longer cooldowns fail fast with the
-  cooldown end and the stored error in the attempt detail
-  (`PeerAttempt.cooldown_until`).
-- An agent-mode timeout no longer puts the whole peer on cooldown. A rate-limit
-  reset hint (`Resets in 4m59s`, `retry after 2h`) extends the cooldown, capped
-  at seven days.
-- `queue_timeout_secs` is one budget per job across all candidate peers, and
-  its default rises from 300 to 1800 seconds.
+  cooldown end and the peer's health state in the attempt detail
+  (`PeerAttempt.cooldown_until`). A skipped peer's stored error is no longer
+  copied into another job's attempt detail or tracing output.
+- A single agent-mode timeout no longer puts the whole peer on cooldown; three
+  consecutive agent-mode timeouts on a peer start its configured cooldown. A
+  rate-limit reset hint (`Resets in 4m59s`, `retry after 2h`) extends the
+  cooldown, capped at seven days.
+- Concurrent failures on one peer keep the cooldown that ends last and its
+  error, so a later failure without a reset hint cannot shorten it. An auth
+  failure still takes precedence.
+- `queue_timeout_secs` is one budget per job across all candidate peers.
+- **Behaviour change:** the default `queue_timeout_secs` rises from 300 to
+  1800 seconds, so configs that do not set it queue agent jobs up to six
+  times longer. Set `queue_timeout_secs = 300` to keep the old limit.
 - Queued workers back off from 100 ms to 1 s between claims and retry SQLite
-  busy or locked errors instead of failing the job.
+  busy or locked errors instead of failing the job. Each claim waits at most
+  250 ms for the SQLite write lock, so a queued job honours its deadline and
+  cancellation under lock contention, and a wait for a cooldown wakes at the
+  cooldown end.
+- Admission re-reads the capacity after acquiring the SQLite write lock, so a
+  limit lowered while a claim waited for the lock is honoured.
+- A job whose queue entry for an earlier peer survived a failed withdrawal
+  gets a fresh ticket on the next peer instead of overtaking its waiters.
 - Update bundled SQLite to address RUSTSEC-2026-0459 and replace the yanked
   `pin-project-lite` version in the lockfile.

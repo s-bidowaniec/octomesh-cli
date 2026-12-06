@@ -898,7 +898,53 @@ fn cooldown_past_queue_deadline_fails_fast_with_until() {
     assert!(start.elapsed() < Duration::from_secs(2), "{result}");
     let error = result["outcome"]["error"].as_str().unwrap();
     assert!(error.contains("cooldown until"), "{error}");
-    assert!(error.contains("quota exhausted"), "{error}");
+    assert!(error.contains("(rate_limited)"), "{error}");
+    // The stored error belongs to the other job and is not disclosed.
+    assert!(!error.contains("quota exhausted"), "{error}");
+}
+
+#[test]
+fn cooldown_skip_does_not_disclose_another_jobs_error() {
+    const MARKER: &str = "seeded-marker-7f3a /private/path prompt excerpt";
+    let mesh = TestMesh::new();
+    let status = mesh.command().arg("status").output().unwrap();
+    assert!(status.status.success());
+    Connection::open(mesh.root.path().join(".octomesh/state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE peer_health SET health = 'rate_limited', last_error = ?1,
+                 cooldown_until = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '+2 hours')
+             WHERE peer_name = 'primary'",
+            [MARKER],
+        )
+        .unwrap();
+
+    // A quick request skips the cooled-down peer and fails over; its result
+    // and its tracing output on stderr must not carry the stored error.
+    let quick = mesh
+        .command()
+        .env("RUST_LOG", "debug")
+        .args(["ask", "coder", "hello"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&quick.stdout);
+    let stderr = String::from_utf8_lossy(&quick.stderr);
+    assert!(quick.status.success(), "{stderr}");
+    assert!(stdout.contains("resolved_peer=backup"), "{stdout}");
+    assert!(stderr.contains("Skipping peer"), "{stderr}");
+    assert!(stderr.contains("(rate_limited)"), "{stderr}");
+    for text in [&stdout, &stderr] {
+        assert!(!text.contains("seeded-marker"), "{text}");
+    }
+
+    // A detached job that fails fast on the cooldown does not carry it either.
+    let job = mesh.ask("primary", "after-cooldown");
+    let result = mesh.result(&job, "failed");
+    let error = result["outcome"]["error"].as_str().unwrap();
+    assert!(error.contains("(rate_limited)"), "{error}");
+    assert!(!result.to_string().contains("seeded-marker"), "{result}");
+    let log = fs::read_to_string(mesh.logs(&job).join("events.jsonl")).unwrap();
+    assert!(!log.contains("seeded-marker"), "{log}");
 }
 
 #[test]
@@ -945,7 +991,7 @@ fn rate_limit_reset_hint_extends_cooldown() {
 #[test]
 fn role_chain_queue_deadline_is_per_job() {
     let mesh = TestMesh::new();
-    mesh.configure("queue_timeout_secs = 2", "cooldown_secs = 3600");
+    mesh.configure("queue_timeout_secs = 4", "cooldown_secs = 3600");
     let limited = mesh.ask("primary", "gate-ratelimit");
     mesh.gate_pids("gate-ratelimit");
     let busy = mesh.ask("backup", "gate-busy");
@@ -954,20 +1000,36 @@ fn role_chain_queue_deadline_is_per_job() {
     let start = Instant::now();
     let waiting = mesh.ask("coder", "gate-waiting");
     mesh.queued(&waiting);
-    // The first candidate goes on a long cooldown late in the queue wait. The
-    // second candidate gets only the rest of the job's queue budget.
-    sleep(Duration::from_millis(1800).saturating_sub(start.elapsed()));
+    // The first candidate goes on a long cooldown about a second into the
+    // queue wait, leaving the poll (at most ~1.25 s apart) ample time to see
+    // it. The second candidate gets only the rest of the job's queue budget.
+    sleep(Duration::from_millis(1000).saturating_sub(start.elapsed()));
     mesh.release("gate-ratelimit");
+    mesh.result(&limited, "failed");
     let result = mesh.result(&waiting, "failed");
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_millis(3500),
+        elapsed < Duration::from_millis(5500),
         "{elapsed:?} {result}"
     );
-    assert!(result["outcome"]["error"]
-        .as_str()
-        .unwrap()
-        .contains("queue timeout"));
+    let error = result["outcome"]["error"].as_str().unwrap();
+    assert!(error.contains("queue timeout"), "{error}");
+    assert!(error.contains("peer 'backup'"), "{error}");
+    let log = fs::read_to_string(mesh.logs(&waiting).join("events.jsonl")).unwrap();
+    let events: Vec<(String, String)> = log
+        .lines()
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            (
+                event["peer"].as_str().unwrap().to_owned(),
+                event["event"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let has = |peer: &str, name: &str| events.iter().any(|(p, e)| p == peer && e == name);
+    assert!(has("primary", "skipped_busy_or_cooldown"), "{log}");
+    assert!(has("backup", "queued"), "{log}");
+    assert!(has("backup", "queue_timeout"), "{log}");
     assert!(!mesh.work.join("gate-waiting.pid").exists());
     mesh.release("gate-busy");
     mesh.result(&limited, "failed");
