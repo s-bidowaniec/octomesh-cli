@@ -464,7 +464,10 @@ impl AgentRun<'_> {
             if let Some(selected) = model_override {
                 entry["model_override"] = selected.into();
             }
-            writeln!(log, "{entry}")
+            // One O_APPEND write per line: `writeln!` on an unbuffered file
+            // issues a write per formatter fragment, so a concurrent reader
+            // (`job` polling, tests) could see a partial JSON line.
+            log.write_all(format!("{entry}\n").as_bytes())
         })();
         if let Err(err) = result {
             warn!(job_id = %self.job_id, %peer, %event, %err, "Failed writing job log");
