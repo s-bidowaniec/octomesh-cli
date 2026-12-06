@@ -92,6 +92,12 @@ coder = ["claude", "codex"]
 so it serves the job only when `codex` is on cooldown, failed, or already
 in the caller chain. See the anti-loop rules below.
 
+One case changes for an empty caller. With `[peers.""]` configured,
+`--caller ""` now names that peer, so quick mode skips it in every role,
+whatever `allow_self_agent` says. A quick-mode role whose only member is
+`""` now fails with "All candidate peers … are unavailable" for
+`--caller ""`. Before the upgrade it ran the empty peer.
+
 ## Routing and filesystem access
 
 - Agent mode skips D-Bus peers. HTTP 5xx responses (including 504 Gateway
@@ -124,8 +130,9 @@ in the caller chain. See the anti-loop rules below.
   - Unset (the default): a job may name the caller's own peer directly,
     because it runs as a separate process. The child's chain then contains
     that name, so a self-delegated job cannot delegate to itself again.
-    Role targets keep skipping the caller exactly as before, so an upgrade
-    does not change which peer serves a role.
+    Role targets keep skipping the caller as before, so an upgrade does
+    not change which peer serves an agent-mode role (for the empty caller,
+    see "State DB upgrade" above).
   - `true`: as unset, and a role may also fall back to the caller. The
     caller moves to the end of the role, so every other eligible peer is
     tried first. The caller serves the role only when the other peers are
@@ -138,6 +145,9 @@ in the caller chain. See the anti-loop rules below.
   An empty caller (`--caller ""`) is anonymous unless the config defines
   `[peers.""]`. Then it names that peer, and the rules above apply to it
   like to any other caller, when the job is submitted and when it runs.
+  A role is never the caller's identity, even a role named `""`: such a
+  role with another eligible member serves `--caller ""` through that
+  member. Quick mode always skips `[peers.""]` in a role for that caller.
 - `deny_paths` contains absolute paths. OctoMesh rejects a working
   directory inside a denied path, resolving symlinks before the check.
   It adds the same paths to the prompt as hard rules. Native agent

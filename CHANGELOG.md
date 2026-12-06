@@ -25,6 +25,10 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   "Anti-loop violation: peer '<name>' is already in the delegation chain".
   An empty caller names `[peers.""]` when the config defines it, so these
   rules also apply to it, and quick mode refuses `octo ask "" --caller ""`.
+  Quick-mode roles skip `[peers.""]` for `--caller ""`; a role whose only
+  member is `""` now fails with all candidates unavailable instead of
+  running the empty peer. A role named `""` with another eligible member
+  still serves `--caller ""` in every mode.
 - Child processes also receive `OCTOMESH_CALLER_CHAIN_JSON`, a lossless form
   of the caller chain. Peer names containing commas or surrounding spaces,
   and the empty peer name, no longer lose their recursion guard in nested

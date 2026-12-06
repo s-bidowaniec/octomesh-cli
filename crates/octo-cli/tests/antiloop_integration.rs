@@ -85,6 +85,19 @@ timeout_secs = 10
         }
     }
 
+    /// Add `[roles] name = members` to the config.
+    fn with_role(self, name: &str, members: &[&str]) -> Self {
+        let path = self.root.path().join("octomesh.toml");
+        let config = fs::read_to_string(&path).unwrap();
+        let line = format!(
+            "[roles]\n{} = {}\n",
+            serde_json::to_string(name).unwrap(),
+            serde_json::to_string(members).unwrap()
+        );
+        fs::write(&path, config.replacen("[roles]\n", &line, 1)).unwrap();
+        self
+    }
+
     /// An `octo` call made from inside a session of the caller's peer.
     fn command(&self) -> Command {
         let mut cmd = Command::new(OCTO);
@@ -268,6 +281,66 @@ fn empty_caller_is_refused_by_a_role_of_only_the_empty_peer() {
             "{policy:?}: {stderr}"
         );
         assert_eq!(mesh.job_count(), 0, "{policy:?}: a job was created");
+    }
+}
+
+/// A role named "" is not the empty caller's identity. With a backup it is
+/// admitted for `--caller ""`: unset and `false` skip the empty peer and use
+/// the backup, and `true` tries the backup first.
+#[test]
+fn empty_named_role_with_a_backup_serves_the_empty_caller() {
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let mesh = TestMesh::with_caller(policy, "").with_role("", &["", "backup"]);
+        let output = mesh
+            .command()
+            .args(["ask", "", "check", "--caller", "", "--mode", "agent"])
+            .arg("--working-dir")
+            .arg(&mesh.work)
+            .output()
+            .unwrap();
+        let id = submitted_job(output);
+        let (routed, _) = succeeded(&mesh, &id);
+        assert_eq!(routed["resolved_peer"], "backup", "{policy:?}: {routed}");
+        let attempts = routed["attempts"].as_array().unwrap();
+        if policy.ends_with("true") {
+            assert_eq!(attempts.len(), 1, "{routed}");
+        } else {
+            assert_eq!(attempts[0]["peer"], "", "{policy:?}: {routed}");
+            assert_eq!(attempts[0]["status"], Value::Null, "{policy:?}: {routed}");
+        }
+        assert_eq!(mesh.job_count(), 1, "{policy:?}");
+    }
+}
+
+/// Quick mode runs in the caller's session, so a role skips `[peers.""]` for
+/// `--caller ""`. A role of only that peer fails with no candidate left; on
+/// main it ran the empty peer.
+#[test]
+fn quick_role_skips_the_empty_peer_for_the_empty_caller() {
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let mesh = TestMesh::with_caller(policy, "");
+        let ask = |role: &str| {
+            mesh.command()
+                .args(["ask", role, "work", "--caller", ""])
+                .output()
+                .unwrap()
+        };
+        let served = ask("coder");
+        let stdout = String::from_utf8_lossy(&served.stdout);
+        assert!(served.status.success(), "{policy:?}: {stdout}");
+        assert!(
+            stdout.starts_with("[octo] resolved_peer=backup "),
+            "{policy:?}: {stdout}"
+        );
+
+        let refused = ask("solo");
+        assert!(!refused.status.success(), "{policy:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("All candidate peers for target 'solo' are unavailable"),
+            "{policy:?}: {stderr}"
+        );
+        assert_eq!(mesh.job_count(), 0, "{policy:?}");
     }
 }
 

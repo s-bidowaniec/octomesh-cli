@@ -299,7 +299,11 @@ impl MeshRouter {
             });
         }
 
-        if self.is_self(req, &req.target) {
+        // A role name is not a peer identity. The empty caller never matched
+        // a role name on main, so a role named "" reaches candidate filtering,
+        // which skips `[peers.""]` and keeps any other eligible member.
+        let empty_role = req.caller.is_empty() && self.config.roles.contains_key(&req.target);
+        if !empty_role && self.is_self(req, &req.target) {
             return Err(MeshError::SelfInvocation {
                 caller: req.caller.clone(),
             });
@@ -1089,6 +1093,58 @@ adapter = "mock"
         router.validate_request(&role).unwrap();
         assert!(!router.is_self(&role, "primary"));
         assert_eq!(router.child_chain(&role, "primary"), ["primary"]);
+    }
+
+    /// A role named "" is a valid role, not the empty caller's identity. With a
+    /// backup it is admitted for `--caller ""` under every policy, the empty
+    /// peer is skipped or ordered last, and a role of only the caller is still
+    /// refused at submit time.
+    #[test]
+    fn empty_named_role_with_a_backup_admits_the_empty_caller() {
+        let router = |policy: &str, members: &[&str]| {
+            let mut router = mesh(policy, 0, &[]);
+            router
+                .config
+                .peers
+                .insert(String::new(), router.config.peers["primary"].clone());
+            router.config.roles.insert(
+                String::new(),
+                members.iter().map(|m| (*m).to_owned()).collect(),
+            );
+            router
+        };
+        let req = |mode| RouteRequest {
+            caller: String::new(),
+            ..request("", mode)
+        };
+        for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+            let mesh = router(policy, &["", "backup"]);
+            mesh.validate_request(&req(RequestMode::Agent))
+                .unwrap_or_else(|err| panic!("{policy:?}: {err:?}"));
+            let candidates = mesh.candidates(&req(RequestMode::Agent)).unwrap();
+            if policy.ends_with("true") {
+                assert_eq!(candidates, ["backup", ""], "{policy:?}");
+                assert!(!mesh.is_self(&req(RequestMode::Agent), ""));
+            } else {
+                assert!(mesh.is_self(&req(RequestMode::Agent), ""), "{policy:?}");
+            }
+            // Quick mode skips the empty peer and keeps the backup.
+            mesh.validate_request(&req(RequestMode::Quick))
+                .unwrap_or_else(|err| panic!("{policy:?}: {err:?}"));
+            assert!(mesh.is_self(&req(RequestMode::Quick), ""));
+
+            let only = router(policy, &[""]);
+            let result = only.validate_request(&req(RequestMode::Agent));
+            if policy.ends_with("true") {
+                result.unwrap();
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(&err, MeshError::InvalidRequest(msg) if msg.contains("no eligible agent peer")),
+                    "{policy:?}: {err:?}"
+                );
+            }
+        }
     }
 
     #[test]
