@@ -16,7 +16,7 @@ OctoMesh/
 └── Projekty/
     └── p_123/
         ├── Repozytoria/
-        │   └── spatial-cad/
+        │   └── example-repo/
         │       └── Maszyny/pc/Agenty/codex/Sesje/r01/Wersje/<id>/
         └── Maszyny/
             ├── pc/Agenty/codex/Sesje/r01/Wersje/<id>/
@@ -50,7 +50,7 @@ W `rclone config` utwórz dwa wpisy.
    konfigurację rclone i podaj kod 2FA, jeśli go używasz. Sprawdź dostęp
    i pojemność poleceniem `rclone about internxt-drive:`. Zgodność planu
    lifetime 5 TB z tym backendem potwierdza ten test na Twoim koncie.
-2. `internxt-crypt` typu `crypt` na `internxt-drive:OctoMeshCipher`.
+2. `internxt-crypt` typu `crypt` na `internxt-drive:example-cipher`.
    Wybierz standardowe szyfrowanie nazw oraz szyfrowanie nazw katalogów.
    Na obu maszynach użyj tego samego hasła i tej samej soli dla
    `crypt`, z odtwarzalną kopią kluczy w bezpiecznym miejscu.
@@ -65,7 +65,7 @@ obiekty. Logiczną strukturę przeglądaj przez
 ### Wariant z lokalnym WebDAV
 
 Jeśli konto i wersja klienta obsługują WebDAV, możesz użyć
-`internxt-dav:OctoMeshCipher` jako zaplecza tego samego typu `crypt`.
+`internxt-dav:example-cipher` jako zaplecza tego samego typu `crypt`.
 Najpierw zaloguj się w oficjalnym Internxt CLI i ustaw bramkę na
 lokalnym interfejsie.
 

@@ -92,7 +92,7 @@ def test_exchange(octo: Path, root: Path) -> None:  # noqa: PLR0915
     assert invoke(args("pc"), root / "pc", check=False).returncode != 0
     draft.write_bytes(b"PC version 2")
     (pc / "files" / ".hidden").write_bytes(b"excluded")
-    repository = pc / "files" / "Repozytoria" / "spatial-cad"
+    repository = pc / "files" / "Repozytoria" / "example-repo"
     repository.mkdir(parents=True)
     (repository / "geometry.txt").write_bytes(b"repository output")
     (vps / "files" / "report.txt").write_bytes(b"VPS version")
@@ -166,7 +166,7 @@ def test_exchange(octo: Path, root: Path) -> None:  # noqa: PLR0915
             cloud_files = sorted(invoke(cloud_args).stdout.splitlines())
             assert len(cloud_files) == EXPECTED_CLOUD_FILE_COUNT
             assert any(
-                path.startswith("Repozytoria/spatial-cad/Maszyny/pc/Agenty/codex/Sesje/r01/")
+                path.startswith("Repozytoria/example-repo/Maszyny/pc/Agenty/codex/Sesje/r01/")
                 for path in cloud_files
             )
             for file in raw.rglob("*"):

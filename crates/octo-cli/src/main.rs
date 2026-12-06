@@ -908,9 +908,14 @@ async fn handle_tool_call(
                 .unwrap_or_default()
                 .into_iter()
                 .map(|state| {
-                    let capacity = router.config().max_concurrent_for_peer(&state.peer_name);
+                    let capacity = router.capacity(&state.peer_name);
                     let mut peer = json!(state);
                     peer["max_concurrent"] = json!(capacity);
+                    // The stored error is another job's adapter output and may
+                    // carry its paths or prompt text; MCP callers see only the
+                    // typed health state. The key stays for response-shape
+                    // compatibility.
+                    peer["last_error"] = Value::Null;
                     peer
                 })
                 .collect();

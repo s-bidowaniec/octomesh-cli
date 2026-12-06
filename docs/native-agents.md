@@ -53,18 +53,72 @@ After a worker crash the lease expires at the attempt deadline plus
 
 Agent workers join a persistent FIFO queue on the first eligible peer
 in the order they reach that peer's queue.
-Admission and lease acquisition are atomic across processes. Quick requests
-try the next peer if capacity is reserved by running or queued work.
+Admission and lease acquisition are atomic across processes. A queued job
+is admitted when the occupied slots plus the live queue entries ahead of it
+are below the peer's `max_concurrent`. Quick requests and
+`failover_when_busy` claims take a slot only when the occupied slots plus
+all live queue entries are below that limit, so they never overtake queued
+jobs. Otherwise they try the next peer.
 Set `failover_when_busy = true` to let agent requests also try later peers
 immediately. Caller exclusions and active cooldowns still apply.
 
-`queue_timeout_secs` defaults to 300 and bounds each wait for a peer.
+`max_concurrent` is live: waiting workers re-read the config file through
+the path it was loaded from, without resolving symlinks, and parse it again
+when its content changes. Raising the limit admits queued jobs at once.
+Lowering it stops further admissions until the running jobs drop below the
+new limit. Retargeting a symlinked config or replacing the file in place
+both take effect. The file is read before a claim takes the state DB's
+write lock; inside the transaction the claim only checks that the file is
+unchanged, so a slow config read never blocks other writers. If the path
+cannot be read or parsed, or resolves to something other than a regular
+file (such as a FIFO), the last good value is kept. All other settings are
+fixed when a job starts.
+
+`queue_timeout_secs` defaults to 1800. It is one budget per job, shared by
+every candidate peer in a role chain. A candidate reached after the budget
+is spent gets one immediate claim and is then skipped.
 Jobs start `queued`, become `running` on admission, and finish as
 `succeeded`, `failed`, `cancelled`, or `interrupted`. A later peer
 attempt may put a job back in `queued`. A queue timeout fails the job.
 Cancelling a queued job withdraws its queue entry without starting an
-attempt. Admission removes expired entries and skips queue heads whose
+attempt. Admission removes expired entries and skips queue entries whose
 worker lock has been released, preserving FIFO order for live jobs.
+
+A cooled-down peer is skipped when a later candidate exists. On the last
+candidate, an agent job waits out a cooldown that ends within its queue
+budget (event `cooldown_wait`); a longer cooldown, or an unhealthy peer
+without an expiry, fails the job at once. The attempt detail then names the
+cooldown end and the peer's health state, for example
+`Peer on cooldown until <time> (rate_limited)`. The error that started the
+cooldown came from another job, so it stays only in that job's own result.
+It is never copied into another job's result or logs. `octo status` does not
+print it, and `mesh_status` returns `last_error` as `null`.
+A rate-limit error that carries a reset
+hint such as `Resets in 4m59s` extends the cooldown to that time, capped at
+seven days. When several jobs on one peer fail at once, the cooldown that
+ends last is kept, together with its error, and an auth failure takes
+precedence over a rate limit.
+A single agent-mode timeout does not start a cooldown, because one slow
+run says nothing about the peer. After three consecutive agent-mode
+timeouts on a peer (across jobs, with no other outcome in between) the peer
+is rate limited for its `cooldown_secs`, and the count starts again. So a
+peer that keeps hanging is taken out of rotation for a bounded time, not
+indefinitely. Any other outcome on the peer, and `octo reset`, clears the
+count. A quick-mode timeout still starts a cooldown at once.
+
+Admission waits at most 250 ms for another process's SQLite write lock per
+claim and then retries. A queued job never waits past its queue budget for
+the lock or for this process's DB connection, and it is never admitted
+after the budget has run out. Cancellation is checked between claims. A
+claim without a queue entry retries lock contention for at most 5 seconds.
+
+### Queue timeout default
+
+**Behaviour change:** the default `queue_timeout_secs` is 1800 seconds (it
+was 300). A config that does not set it now lets an agent job wait up to 30
+minutes for a slot or a short cooldown before it fails with a queue
+timeout. Set `queue_timeout_secs = 300` to keep the old limit.
+`octomesh.toml.example` sets 1800, matching the default.
 `octo status` and `mesh_status` show each peer's occupied slots,
 configured capacity, and current queue length.
 
@@ -72,17 +126,45 @@ configured capacity, and current queue length.
 
 The first open with the new binary automatically migrates the SQLite
 schema to version 2. Existing cooldowns and history are preserved.
+The `peer_timeouts` table, which counts consecutive agent-mode timeouts,
+is created on open when missing; older binaries ignore it.
 Active legacy reservations count as occupied slots until their original
-deadline. Drain old workers and restart long-lived MCP servers before
-switching binaries so all processes sharing the DB use the same lease
-tables. Back up the DB before upgrading. Restore that backup for a rollback.
+deadline.
+
+Upgrade with a stop and switch. All processes sharing the DB must run the
+same binary; consistent admission and timeout-strike counting are
+guaranteed only then, and running old and new binaries side by side on one
+DB is not supported:
+
+1. Drain old workers until no job is `queued` or `running`, and stop
+   long-lived `octo mcp-serve` processes.
+2. Replace every entry point that runs the old binary: the vendor MCP
+   settings, shell aliases, `OCTOMESH_BIN` and scripts that call `octo ask`
+   or `octo reset`.
+3. Back up the DB, then start the new binary.
+
+An older binary cannot clear the timeout count. A strike records the peer's
+health timestamp, and the next timeout discards strikes made before a
+health update. This is a best effort only: an older binary's reset, or its
+success on a ready peer, updates that timestamp and ends the run, but its
+success while another job's cooldown is active leaves the timestamp
+unchanged, so earlier strikes survive and a later timeout can start a
+cooldown sooner than three in a row. Use the stop and switch.
+
+For a rollback, stop the new processes and restore the backup taken before
+the upgrade. Keeping the upgraded DB with the older binary is not
+supported: the older binary ignores `peer_timeouts`, and strikes left over
+from before the rollback are discarded after a later upgrade only if the
+older binary updated that peer's health timestamp in the meantime. Run
+`octo reset` after such a later upgrade to clear them.
 
 ## Routing and filesystem access
 
 - Agent mode skips D-Bus peers. HTTP 5xx responses (including 504 Gateway
   Timeout) and overload from native CLI adapters retry on the same peer
-  up to twice, with 250 ms and 500 ms delays and no cooldown. Execution
-  timeouts, auth failures, and rate limits start a peer cooldown and
+  up to twice, with 250 ms and 500 ms delays and no cooldown. Quick-mode
+  execution timeouts, repeated agent-mode timeouts (see above), auth
+  failures, and rate limits start a peer cooldown and
   proceed to failover. After retries are exhausted or a peer returns
   another error, role routing tries the next eligible peer. Any edits
   from an earlier attempt remain in the working directory when a request
@@ -127,7 +209,7 @@ Add these keys to the top-level section of the existing
 
 ```toml
 agent_timeout_secs = 5400
-queue_timeout_secs = 300
+queue_timeout_secs = 1800
 failover_when_busy = false
 deny_paths = ["/path/to/protected-worktree"]
 # Optional, when a systemd user manager is available

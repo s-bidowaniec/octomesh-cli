@@ -77,6 +77,7 @@ fn test_config() -> MeshConfig {
         agent_memory_max: None,
         queue_timeout_secs: 300,
         failover_when_busy: false,
+        source_path: None,
     }
 }
 
@@ -230,7 +231,27 @@ async fn test_reset_peer_health_clears_cooldown() {
         .await
         .expect("failover succeeds");
 
-    assert!(!board.is_peer_available("mock_primary").unwrap());
+    assert!(!board.is_peer_available("mock_primary", 1).unwrap());
     board.reset_peer_health(Some("mock_primary")).unwrap();
-    assert!(board.is_peer_available("mock_primary").unwrap());
+    assert!(board.is_peer_available("mock_primary", 1).unwrap());
+}
+
+#[test]
+fn peer_availability_uses_the_given_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let board = Blackboard::open(&path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let lease = |stamp: &str| {
+        db.execute(
+            "INSERT INTO peer_leases (peer_name, stamp, expires_at) VALUES ('peer', ?1, ?2)",
+            rusqlite::params![stamp, i64::MAX],
+        )
+        .unwrap();
+    };
+    lease("a");
+    lease("b");
+    assert!(board.is_peer_available("peer", 3).unwrap());
+    lease("c");
+    assert!(!board.is_peer_available("peer", 3).unwrap());
 }
