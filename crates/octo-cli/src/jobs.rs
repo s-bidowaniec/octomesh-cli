@@ -512,18 +512,27 @@ async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult
         deadline,
         cancelled: &cancelled,
     });
-    let router = mesh_router_with(&pending.config, config, &pending.db, &pending.cwd, bound)
-        .map_err(|err| match err.downcast_ref::<DbError>() {
-            Some(DbError::Cancelled) => MeshError::Cancelled.into(),
-            Some(db) if db.is_busy() && deadline.is_some_and(|d| Instant::now() >= d) => {
-                MeshError::QueueTimeout {
-                    peer: pending.request.target.clone(),
-                    seconds: budget_secs,
-                }
-                .into()
+    // A snapshot carries the runner dir the submitter resolved (absolute), so
+    // the base only matters for requests written without a snapshot.
+    let router = mesh_router_with(
+        &pending.config,
+        config,
+        &pending.db,
+        &pending.cwd,
+        &pending.cwd,
+        bound,
+    )
+    .map_err(|err| match err.downcast_ref::<DbError>() {
+        Some(DbError::Cancelled) => MeshError::Cancelled.into(),
+        Some(db) if db.is_busy() && deadline.is_some_and(|d| Instant::now() >= d) => {
+            MeshError::QueueTimeout {
+                peer: pending.request.target.clone(),
+                seconds: budget_secs,
             }
-            _ => load_error(),
-        })?;
+            .into()
+        }
+        _ => load_error(),
+    })?;
     let job_id = status.job_id.clone();
     let mut set_running = |running| {
         let state = if running {

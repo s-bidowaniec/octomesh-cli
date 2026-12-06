@@ -237,6 +237,24 @@ struct ResolvedPaths {
 }
 
 impl ResolvedPaths {
+    /// Directory a relative `adapter_runner_dir` (and the default runner
+    /// directory) is resolved against. A config found in the cwd or an
+    /// enclosing directory is a workspace config whose runner settings (for
+    /// example `uv run --project adapters`) name paths inside that workspace,
+    /// so they resolve against the config's directory, wherever in the
+    /// workspace the caller runs. Other configs (`--config`,
+    /// `$OCTOMESH_CONFIG`, global) keep the invocation directory as before.
+    fn runner_base(&self, cwd: &Path) -> PathBuf {
+        match self.config_source {
+            "cwd" | "ancestor" => self
+                .config
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map_or_else(|| cwd.to_owned(), |dir| absolute(cwd, dir.to_owned())),
+            _ => cwd.to_owned(),
+        }
+    }
+
     fn emit_warnings(&self) {
         for warning in &self.warnings {
             eprintln!("octo: warning: {warning}");
@@ -980,8 +998,7 @@ async fn main() -> Result<()> {
                 Err(err.into())
             } else {
                 cmd_ask(
-                    &paths.config,
-                    &paths.db,
+                    &paths,
                     RouteRequest {
                         target,
                         prompt,
@@ -1040,7 +1057,7 @@ async fn main() -> Result<()> {
         Commands::McpServe => {
             let paths = resolve_paths(cli.config, cli.db);
             paths.emit_warnings();
-            cmd_mcp_serve(&paths.config, &paths.db).await
+            cmd_mcp_serve(&paths).await
         }
         Commands::Workspace { command } => cmd_workspace(command),
     }
@@ -1284,13 +1301,19 @@ fn cmd_status(paths: &ResolvedPaths, as_json: bool) -> Result<()> {
 /// (for example a workspace `octomesh.toml` symlink) means a callback reads
 /// the config that path selects now, not a target the symlink no longer
 /// points to. Admission reads the live `max_concurrent` through the same path.
+///
+/// `runner_base` is the directory the adapter runner starts in by default and
+/// that a relative `adapter_runner_dir` is resolved against (see
+/// `ResolvedPaths::runner_base`); `cwd` stays the base for the caller's
+/// relative `working_dir`. A nested callback keeps the inherited runner dir.
 pub(crate) fn mesh_router(
     config_path: &Path,
     config: MeshConfig,
     db_path: &Path,
     cwd: &Path,
+    runner_base: &Path,
 ) -> Result<MeshRouter> {
-    mesh_router_with(config_path, config, db_path, cwd, None)
+    mesh_router_with(config_path, config, db_path, cwd, runner_base, None)
 }
 
 /// `mesh_router` with a startup bound: `bound` limits how long startup waits
@@ -1301,6 +1324,7 @@ pub(crate) fn mesh_router_with(
     mut config: MeshConfig,
     db_path: &Path,
     cwd: &Path,
+    runner_base: &Path,
     bound: Option<octo_core::StartupBound<'_>>,
 ) -> Result<MeshRouter> {
     // Configs parsed from bytes (and job snapshots) carry no source path;
@@ -1325,8 +1349,13 @@ pub(crate) fn mesh_router_with(
     } else {
         None
     }
-    .or_else(|| config.adapter_runner_dir.as_ref().map(|dir| cwd.join(dir)))
-    .unwrap_or_else(|| cwd.to_owned());
+    .or_else(|| {
+        config
+            .adapter_runner_dir
+            .as_ref()
+            .map(|dir| runner_base.join(dir))
+    })
+    .unwrap_or_else(|| runner_base.to_owned());
     config.adapter_runner_dir = Some(runner_dir.clone());
     let router = MeshRouter::new(config, board, cwd);
     startup_board.restore_lock_wait()?;
@@ -1369,14 +1398,14 @@ enum AskResult {
 }
 
 impl<'a> AskRuntime<'a> {
-    fn new(config: &'a Path, db: &Path, cwd: &'a Path) -> Result<Self> {
+    fn new(config: &'a Path, db: &Path, cwd: &'a Path, runner_base: &Path) -> Result<Self> {
         let LoadedConfig {
             config: loaded,
             raw: config_snapshot,
             regular: config_regular,
         } = read_config(config)?;
         let selected_config = std::path::absolute(config)?;
-        let router = mesh_router(&selected_config, loaded, db, cwd)?;
+        let router = mesh_router(&selected_config, loaded, db, cwd, runner_base)?;
         let db = db.canonicalize()?;
         let jobs = Jobs::new(&db);
         Ok(Self {
@@ -1445,9 +1474,10 @@ impl<'a> AskRuntime<'a> {
     }
 }
 
-async fn cmd_ask(config_path: &Path, db_path: &Path, req: RouteRequest) -> Result<()> {
+async fn cmd_ask(paths: &ResolvedPaths, req: RouteRequest) -> Result<()> {
     let cwd = std::env::current_dir()?;
-    let runtime = AskRuntime::new(config_path, db_path, &cwd)?;
+    let runner_base = paths.runner_base(&cwd);
+    let runtime = AskRuntime::new(&paths.config, &paths.db, &cwd, &runner_base)?;
     if req.mode == RequestMode::Agent && !req.readonly && inherited_readonly() {
         eprintln!("octo: warning: {INHERITED_READONLY_WARNING}");
     }
@@ -1568,10 +1598,12 @@ struct JsonRpcRequest {
     params: Value,
 }
 
-async fn cmd_mcp_serve(config_path: &Path, db_path: &Path) -> Result<()> {
+async fn cmd_mcp_serve(paths: &ResolvedPaths) -> Result<()> {
+    let (config_path, db_path) = (paths.config.as_path(), paths.db.as_path());
     let cwd = std::env::current_dir()?;
     let workspace = active_workspace(&cwd);
-    let runtime = AskRuntime::new(config_path, db_path, &cwd)?;
+    let runner_base = paths.runner_base(&cwd);
+    let runtime = AskRuntime::new(config_path, db_path, &cwd, &runner_base)?;
 
     info!(
         config = %config_path.display(),

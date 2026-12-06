@@ -732,6 +732,107 @@ fn workspace_subdirectory_uses_ancestor_config_and_store() {
         .any(|peer| peer["peer_name"] == "solo"));
 }
 
+/// A workspace config whose adapter runner lives in the workspace and is
+/// named relative to it, as `octo init` sets it up (`--project adapters`).
+fn write_workspace_relative_runner(ws: &Path) {
+    let adapters = ws.join("adapters");
+    fs::create_dir_all(&adapters).unwrap();
+    fs::write(
+        adapters.join("runner.py"),
+        "import json, os, sys\nreq = json.load(sys.stdin)\n\
+         print(json.dumps({\"status\": \"OK\", \"output\": \"done: \" + req[\"prompt\"] \
+         + \" in \" + req[\"working_dir\"] + \" from \" + os.getcwd()}))\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("octomesh.toml"),
+        "max_depth = 2\nadapter_runner = [\"python3\", \"runner.py\"]\n\
+         adapter_runner_dir = \"adapters\"\n\n[roles]\nfast = [\"solo\"]\n\n\
+         [peers.solo]\nadapter = \"mock\"\ntimeout_secs = 30\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn workspace_relative_runner_works_from_a_subdirectory() {
+    let env = Env::new();
+    write_workspace_relative_runner(&env.ws);
+    let adapters = env.ws.join("adapters");
+    let sub = env.ws.join("a/b");
+    fs::create_dir_all(&sub).unwrap();
+    let expected = |prompt: &str, dir: &Path| {
+        format!(
+            "done: {prompt} in {} from {}",
+            dir.display(),
+            adapters.display()
+        )
+    };
+
+    // Detached job from the subdirectory, with the caller's `--working-dir .`
+    // still resolved against the invocation directory.
+    let out = env
+        .octo(&sub)
+        .args([
+            "ask",
+            "solo",
+            "hello",
+            "--mode",
+            "agent",
+            "--working-dir",
+            ".",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let submitted: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = submitted["job_id"].as_str().unwrap().to_owned();
+    let out = env
+        .octo(&sub)
+        .args(["job", "wait", &id, "--timeout", "60"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let out = env
+        .octo(&sub)
+        .args(["job", "result", &id])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"]["state"], "succeeded", "{result}");
+    assert_eq!(
+        result["outcome"]["result"]["output"],
+        expected("hello", &sub),
+        "{result}"
+    );
+
+    // Quick requests use the same runner directory.
+    let out = env
+        .octo(&sub)
+        .args(["ask", "solo", "quick", "--working-dir", "."])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let quick = stdout(&out);
+    assert!(quick.contains(&expected("quick", &sub)), "{quick}");
+
+    // The MCP server started in the subdirectory resolves it the same way.
+    let mut mcp = Mcp::spawn(env.octo(&sub));
+    let agent = json!({"target": "solo", "prompt": "mcp", "mode": "agent", "working_dir": sub});
+    let (is_error, text) = mcp.call("mesh_ask", agent);
+    assert!(!is_error, "{text}");
+    let submitted: Value = serde_json::from_str(&text).unwrap();
+    let job_id = submitted["job_id"].as_str().unwrap().to_owned();
+    let finished = mcp_job_outcome(&mut mcp, &job_id);
+    assert_eq!(finished["status"]["state"], "succeeded", "{finished}");
+    assert_eq!(
+        finished["outcome"]["result"]["output"],
+        expected("mcp", &sub),
+        "{finished}"
+    );
+    mcp.shutdown();
+}
+
 /// Seed one unread message for `solo` and one succeeded job into `db`, the
 /// store a pre-ancestor-discovery binary used by default. Returns the job id.
 fn seed_legacy_store(env: &Env, cwd: &Path, db: &Path) -> String {

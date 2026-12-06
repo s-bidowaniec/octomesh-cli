@@ -17,9 +17,12 @@ CLI harness.
 
 The working directory must exist. Relative paths resolve from the
 submitting OctoMesh process's current directory. Each attempt starts the
-native CLI there. The adapter runner has its own directory, which defaults
-to the mesh's startup directory. Set `adapter_runner_dir` if the adapter
-installation is somewhere else.
+native CLI there. The adapter runner has its own directory. With a
+workspace config (`./octomesh.toml` or one in an enclosing directory) it
+defaults to the config's directory and a relative `adapter_runner_dir`
+resolves against it; with `--config`, `$OCTOMESH_CONFIG` or the global
+config both use the mesh's startup directory. Set `adapter_runner_dir` if
+the adapter installation is somewhere else.
 
 `mesh_ask` returns the `job_id` and the initial state immediately. Pass
 `{"job_id":"<id>"}` to `mesh_job_status` or `mesh_job_result`. A result

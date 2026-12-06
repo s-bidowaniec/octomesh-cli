@@ -48,6 +48,13 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   global config it was routed by before (with a stderr warning), whatever its
   path, including the workspace's `.octomesh/state.db`, so a pinned script
   never sends a job to a different peer after the upgrade.
+  With a config found in the current or an enclosing directory, the adapter
+  runner starts in that config's directory and a relative
+  `adapter_runner_dir` resolves against it, so a workspace-relative runner
+  (`uv run --project adapters`) works from any subdirectory, for the CLI,
+  MCP and detached jobs alike. A relative `--working-dir` still resolves
+  against the invocation directory; `--config`, `$OCTOMESH_CONFIG` and the
+  global config keep the invocation directory as the runner base.
   Running jobs are unaffected because workers use the paths stored with the
   job.
 - **Breaking:** `octo ask --readonly --mode agent` and MCP `mesh_ask` with
