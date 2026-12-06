@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use octo_core::{Blackboard, MeshConfig, MeshRouter, RequestMode, RouteRequest, RouteResult};
+use octo_core::{
+    Blackboard, MeshConfig, MeshError, MeshRouter, RequestMode, RouteRequest, RouteResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -90,6 +92,26 @@ enum Commands {
         /// Explicit working directory for the native agent
         #[arg(long)]
         working_dir: Option<PathBuf>,
+
+        /// Model for this request only (overrides the peer's configured model).
+        /// Requires a single-peer target whose adapter can select a model and
+        /// whose configured args carry no model flag.
+        #[arg(long, allow_hyphen_values = true)]
+        model: Option<String>,
+
+        /// Queue budget in seconds (1..=86400) for an agent job; overrides
+        /// queue_timeout_secs. One budget covers worker startup (including
+        /// SQLite lock waits), every peer queue wait and a short cooldown wait
+        /// on the last candidate. With failover_when_busy no peer queue is
+        /// joined, but startup lock waits are still bounded by it. Quick mode
+        /// ignores it.
+        // Parsed after Clap so that malformed values report invalid_request.
+        #[arg(
+            long = "queue-timeout",
+            value_name = "SECS",
+            allow_hyphen_values = true
+        )]
+        queue_timeout: Option<String>,
     },
 
     /// Poll, fetch or cancel a detached agent job
@@ -271,7 +293,18 @@ async fn main() -> Result<()> {
             readonly,
             mode,
             working_dir,
+            model,
+            queue_timeout,
         } => {
+            let queue_timeout = queue_timeout
+                .as_deref()
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| MeshError::InvalidOption(queue_timeout_detail()).into())
+                })
+                .transpose()
+                .map_err(invalid_request_exit)?;
             let (cfg_path, db_path) = resolve_paths(cli.config, cli.db);
             let resolved_caller = caller
                 .or_else(|| std::env::var("OCTOMESH_DEFAULT_CALLER").ok())
@@ -292,9 +325,12 @@ async fn main() -> Result<()> {
                         RequestMode::Quick
                     },
                     working_dir,
+                    model,
+                    queue_timeout_secs: queue_timeout,
                 },
             )
             .await
+            .map_err(invalid_request_exit)
         }
         Commands::Job { command } => {
             let (_, db) = resolve_paths(cli.config, cli.db);
@@ -472,10 +508,30 @@ fn cmd_status(config_path: &Path, db_path: &Path) -> Result<()> {
 }
 
 fn mesh_router(config_path: &Path, db_path: &Path, cwd: &Path) -> Result<MeshRouter> {
-    let mut config = MeshConfig::load_from_path(config_path)?;
-    let board = Blackboard::open(db_path)?;
+    let config = MeshConfig::load_from_path(config_path)?;
+    mesh_router_with(config, config_path, db_path, cwd, None)
+}
+
+/// Build the router from a loaded config. `bound` limits how long startup
+/// waits for the SQLite lock, including peer registration, and lets a
+/// cancellation end the wait; afterwards the default wait applies again.
+fn mesh_router_with(
+    mut config: MeshConfig,
+    config_path: &Path,
+    db_path: &Path,
+    cwd: &Path,
+    bound: Option<octo_core::StartupBound<'_>>,
+) -> Result<MeshRouter> {
+    let board = Blackboard::open_until(db_path, bound)?;
+    if let Some(bound) = bound {
+        // Register peers here so the write is bounded; the router's own
+        // registration then finds the rows and its failure is ignored.
+        let peer_names: Vec<String> = config.peers.keys().cloned().collect();
+        board.ensure_peers_until(&peer_names, bound)?;
+    }
     let db_path = db_path.canonicalize()?;
     let board = board.with_worker_locks(Jobs::root_for(&db_path));
+    let startup_board = board.clone();
     let (min_depth, ancestors) = env_router_context();
     let runner_dir = if min_depth > 0 {
         std::env::var_os("OCTOMESH_RUNNER_DIR").map(PathBuf::from)
@@ -485,7 +541,9 @@ fn mesh_router(config_path: &Path, db_path: &Path, cwd: &Path) -> Result<MeshRou
     .or_else(|| config.adapter_runner_dir.as_ref().map(|dir| cwd.join(dir)))
     .unwrap_or_else(|| cwd.to_owned());
     config.adapter_runner_dir = Some(runner_dir.clone());
-    Ok(MeshRouter::new(config, board, cwd)
+    let router = MeshRouter::new(config, board, cwd);
+    startup_board.restore_lock_wait()?;
+    Ok(router
         .with_env_context(min_depth, ancestors)
         .with_callback_env(std::collections::HashMap::from([
             (
@@ -564,6 +622,35 @@ async fn cmd_ask(config_path: &Path, db_path: &Path, req: RouteRequest) -> Resul
         AskResult::Agent(status) => println!("{}", serde_json::to_string_pretty(&status)?),
     }
     Ok(())
+}
+
+/// Rejection of a queue timeout that is not an integer (CLI and MCP).
+fn queue_timeout_detail() -> String {
+    format!(
+        "queue_timeout_secs must be an integer between 1 and {}",
+        octo_core::router::MAX_REQUEST_QUEUE_TIMEOUT_SECS
+    )
+}
+
+/// A non-negative JSON integer, including integral decimals such as `1.0`
+/// that JSON Schema also accepts as `integer`.
+fn json_integer(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|secs| secs.fract() == 0.0 && (0.0..=u64::MAX as f64).contains(secs))
+            .map(|secs| secs as u64)
+    })
+}
+
+/// Report a rejected per-request option as `invalid_request` with exit code 2.
+/// Other request validation keeps its existing error text and exit status.
+fn invalid_request_exit(err: anyhow::Error) -> anyhow::Error {
+    if let Some(MeshError::InvalidOption(detail)) = err.downcast_ref::<MeshError>() {
+        eprintln!("error: invalid_request: {detail}");
+        std::process::exit(2);
+    }
+    err
 }
 
 fn default_identity(arg: Option<String>) -> String {
@@ -795,7 +882,9 @@ async fn handle_mcp_request(
                                 "include_diff": { "type": "boolean", "default": false, "description": "Include git status and truncated git diff in context" },
                                 "readonly": { "type": "boolean", "default": false, "description": "Force quick read-only mode" },
                                 "mode": { "type": "string", "enum": ["quick", "agent"], "default": "quick" },
-                                "working_dir": { "type": "string", "description": "Existing working directory. Required in agent mode." }
+                                "working_dir": { "type": "string", "description": "Existing working directory. Required in agent mode." },
+                                "model": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$", "description": "Model for this request only (overrides the peer's configured model). Requires a single-peer target whose adapter can select a model and whose configured args carry no model flag. Rejections start with invalid_request." },
+                                "queue_timeout_secs": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Queue budget in seconds for an agent job (overrides the configured queue_timeout_secs). One budget covers worker startup including SQLite lock waits, every peer queue wait and a short cooldown wait on the last candidate. With failover_when_busy no peer queue is joined, but startup lock waits are still bounded by it. Ignored in quick mode. Values outside 1..=86400 are rejected with invalid_request." }
                             }
                         }
                     },
@@ -992,6 +1081,38 @@ async fn handle_tool_call(
                     None => return mcp_text_result(id, "Invalid working_dir".into(), true),
                 },
             };
+            // The schema types both options as non-null, so an explicit null
+            // is rejected rather than read as absent.
+            let model = match args.get("model") {
+                None => None,
+                Some(model) => match model.as_str() {
+                    Some(model) => Some(model.to_owned()),
+                    None => {
+                        return mcp_text_result(
+                            id,
+                            "mesh_ask failed: invalid_request: model must be a string".into(),
+                            true,
+                        )
+                    }
+                },
+            };
+            // Range checks happen in request validation, shared with the CLI.
+            let queue_timeout_secs = match args.get("queue_timeout_secs") {
+                None => None,
+                Some(secs) => match json_integer(secs) {
+                    Some(secs) => Some(secs),
+                    None => {
+                        return mcp_text_result(
+                            id,
+                            format!(
+                                "mesh_ask failed: invalid_request: {}",
+                                queue_timeout_detail()
+                            ),
+                            true,
+                        )
+                    }
+                },
+            };
             match runtime
                 .dispatch(RouteRequest {
                     target,
@@ -1002,6 +1123,8 @@ async fn handle_tool_call(
                     readonly,
                     mode,
                     working_dir,
+                    model,
+                    queue_timeout_secs,
                 })
                 .await
             {
@@ -1009,7 +1132,14 @@ async fn handle_tool_call(
                     let body = serde_json::to_string_pretty(&res).unwrap_or_default();
                     mcp_text_result(id, body, false)
                 }
-                Err(e) => mcp_text_result(id, format!("mesh_ask failed: {e}"), true),
+                Err(e) => match e.downcast_ref::<MeshError>() {
+                    Some(MeshError::InvalidOption(detail)) => mcp_text_result(
+                        id,
+                        format!("mesh_ask failed: invalid_request: {detail}"),
+                        true,
+                    ),
+                    _ => mcp_text_result(id, format!("mesh_ask failed: {e}"), true),
+                },
             }
         }
         "mesh_job_status" | "mesh_job_result" | "mesh_job_cancel" => {

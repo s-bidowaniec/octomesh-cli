@@ -47,6 +47,19 @@ impl AdapterErrorCode {
     pub fn is_transient(self) -> bool {
         matches!(self, Self::Transient)
     }
+
+    /// Job event name for this status (the `Debug` spelling).
+    pub fn event_name(self) -> &'static str {
+        match self {
+            Self::Ok => "Ok",
+            Self::RateLimited => "RateLimited",
+            Self::Timeout => "Timeout",
+            Self::Transient => "Transient",
+            Self::AuthError => "AuthError",
+            Self::CliNotFound => "CliNotFound",
+            Self::ExecError => "ExecError",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

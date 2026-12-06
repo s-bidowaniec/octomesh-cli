@@ -98,6 +98,8 @@ async fn test_automatic_failover_on_rate_limit_and_cooldown_persistence() {
             readonly: true,
             mode: RequestMode::Quick,
             working_dir: None,
+            model: None,
+            queue_timeout_secs: None,
         })
         .await
         .expect("failover to mock_backup should succeed");
@@ -128,6 +130,8 @@ async fn test_automatic_failover_on_rate_limit_and_cooldown_persistence() {
             readonly: true,
             mode: RequestMode::Quick,
             working_dir: None,
+            model: None,
+            queue_timeout_secs: None,
         })
         .await
         .expect("second request should route directly to mock_backup");
@@ -153,6 +157,8 @@ async fn test_anti_loop_guard_rejects_depth_and_self_invocation() {
             readonly: true,
             mode: RequestMode::Quick,
             working_dir: None,
+            model: None,
+            queue_timeout_secs: None,
         })
         .await
         .expect_err("depth 3 must be rejected");
@@ -176,6 +182,8 @@ async fn test_anti_loop_guard_rejects_depth_and_self_invocation() {
             readonly: false,
             mode: RequestMode::Quick,
             working_dir: None,
+            model: None,
+            queue_timeout_secs: None,
         })
         .await
         .expect_err("self invocation must be rejected");
@@ -199,6 +207,8 @@ async fn test_anti_loop_guard_rejects_depth_and_self_invocation() {
             readonly: true,
             mode: RequestMode::Quick,
             working_dir: None,
+            model: None,
+            queue_timeout_secs: None,
         })
         .await
         .expect_err("inherited depth > max_depth must be rejected");
@@ -227,6 +237,8 @@ async fn test_reset_peer_health_clears_cooldown() {
             readonly: true,
             mode: RequestMode::Quick,
             working_dir: None,
+            model: None,
+            queue_timeout_secs: None,
         })
         .await
         .expect("failover succeeds");

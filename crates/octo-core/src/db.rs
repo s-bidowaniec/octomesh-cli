@@ -58,6 +58,32 @@ pub enum DbError {
     LockPoisoned,
     #[error("Invalid timestamp stored in database: {0}")]
     TimestampParse(String),
+    #[error("Cancelled while waiting for the database")]
+    Cancelled,
+}
+
+impl DbError {
+    /// True when another connection held the SQLite lock past the wait.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Sqlite(err) if is_busy(err))
+    }
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Key of a model in `override_cooldowns`. Only a SHA-256 digest is stored,
+/// so a credential pasted as a model name never reaches the database.
+fn model_key(model: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("octomesh-model-cooldown\0{model}"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +206,8 @@ pub(crate) struct CooldownInfo {
     /// End of the cooldown, or `None` for an unhealthy peer without an expiry.
     pub(crate) until: Option<DateTime<Utc>>,
     pub(crate) health: PeerHealth,
+    /// Only the request's model override is cooling down, not the peer.
+    pub(crate) model_only: bool,
 }
 
 /// Slot usage seen by a claim that found no free slot.
@@ -191,6 +219,25 @@ pub(crate) struct BusyInfo {
     pub(crate) queued: u32,
     /// Live queue entries ahead of the caller.
     pub(crate) rank: u32,
+}
+
+/// What a claim asks for: the lease length and the request's model override,
+/// whose own cooldown the claim also checks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlotRequest<'m> {
+    pub(crate) lease_secs: u64,
+    pub(crate) model: Option<&'m str>,
+}
+
+impl SlotRequest<'_> {
+    /// A claim without a model override.
+    #[cfg(test)]
+    pub(crate) fn lease(lease_secs: u64) -> Self {
+        Self {
+            lease_secs,
+            model: None,
+        }
+    }
 }
 
 pub(crate) enum Admission<'a> {
@@ -308,6 +355,42 @@ impl PeerLease<'_> {
         Ok(cooled)
     }
 
+    /// Release the slot and cool down only `model` on this peer. The peer's
+    /// health and its other models are unaffected.
+    pub(crate) fn finish_model_cooldown(
+        &self,
+        model: &str,
+        cooldown_secs: u64,
+    ) -> Result<(), DbError> {
+        let mut conn = self.board.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let millis = Utc::now().timestamp_millis();
+        let released = tx.execute(
+            "DELETE FROM peer_leases WHERE peer_name = ?1 AND stamp = ?2 AND expires_at > ?3",
+            params![self.peer, self.stamp, millis],
+        )?;
+        if released != 0 {
+            tx.execute(
+                "DELETE FROM override_cooldowns WHERE cooldown_until <= ?1",
+                [millis],
+            )?;
+            let secs = i64::try_from(cooldown_secs).unwrap_or(i64::MAX / 2000);
+            tx.execute(
+                "INSERT INTO override_cooldowns (peer_name, model_key, cooldown_until)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(peer_name, model_key) DO UPDATE SET
+                   cooldown_until = max(cooldown_until, excluded.cooldown_until)",
+                params![
+                    self.peer,
+                    model_key(model),
+                    millis.saturating_add(secs.saturating_mul(1000))
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Record a finished attempt's health without weakening an active state.
     ///
     /// An inactive state (ready, or an expired cooldown) is replaced. An
@@ -383,22 +466,107 @@ impl Drop for PeerWait<'_> {
     }
 }
 
+/// Longest single SQLite lock wait during a bounded startup. The deadline can
+/// be far beyond what SQLite's millisecond busy timeout represents, and
+/// cancellation is checked between slices, so each wait stays short.
+const STARTUP_LOCK_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Bounds a worker's startup: an absolute deadline for SQLite lock waits and
+/// a cancellation check consulted between waits.
+#[derive(Clone, Copy)]
+pub struct StartupBound<'a> {
+    pub deadline: Instant,
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+/// Run a startup step, waiting for the SQLite lock no longer than the bound's
+/// deadline leaves. Each wait is at most [`STARTUP_LOCK_SLICE`]; a busy step
+/// is retried while time remains and the job is not cancelled. Without a
+/// bound the step runs once with the connection's current wait.
+fn retry_until<T>(
+    conn: &mut Connection,
+    bound: Option<StartupBound<'_>>,
+    mut step: impl FnMut(&mut Connection) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let Some(bound) = bound else {
+        return step(conn);
+    };
+    loop {
+        if (bound.cancelled)() {
+            return Err(DbError::Cancelled);
+        }
+        let remaining = bound.deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(remaining.min(STARTUP_LOCK_SLICE))?;
+        match step(conn) {
+            Err(err) if err.is_busy() && Instant::now() < bound.deadline => {
+                let left = bound.deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(left.min(std::time::Duration::from_millis(10)));
+            }
+            Err(err) if err.is_busy() && (bound.cancelled)() => return Err(DbError::Cancelled),
+            result => return result,
+        }
+    }
+}
+
 impl Blackboard {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::open_until(path, None)
+    }
+
+    /// Open the database. With a `bound`, every startup step waits for the
+    /// SQLite lock only as long as its deadline leaves, in short slices, and a
+    /// busy step is retried until the deadline passes or the job is
+    /// cancelled. Until [`Blackboard::restore_lock_wait`] a single lock wait
+    /// stays at most one slice.
+    pub fn open_until(
+        path: impl AsRef<Path>,
+        bound: Option<StartupBound<'_>>,
+    ) -> Result<Self, DbError> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).ok();
             }
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(DEFAULT_LOCK_WAIT)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        let board = Self {
+        retry_until(&mut conn, bound, |conn| {
+            Ok(conn.pragma_update(None, "journal_mode", "WAL")?)
+        })?;
+        retry_until(&mut conn, bound, Self::create_schema)?;
+        if let Some(bound) = bound {
+            let remaining = bound.deadline.saturating_duration_since(Instant::now());
+            conn.busy_timeout(remaining.min(STARTUP_LOCK_SLICE))?;
+        }
+        Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             job_root: None,
-        };
-        board.init_schema()?;
-        Ok(board)
+        })
+    }
+
+    /// Register peers within a startup bound, in one write transaction.
+    pub fn ensure_peers_until(
+        &self,
+        peer_names: &[String],
+        bound: StartupBound<'_>,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let result = retry_until(&mut conn, Some(bound), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::insert_peers(&tx, peer_names)?;
+            tx.commit()?;
+            Ok(())
+        });
+        // The rows exist now, so a repeated registration before
+        // `restore_lock_wait` need not wait for the lock at all.
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        result
+    }
+
+    /// Restore the default SQLite lock wait after a bounded startup.
+    pub fn restore_lock_wait(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.busy_timeout(DEFAULT_LOCK_WAIT)?;
+        Ok(())
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {
@@ -429,6 +597,10 @@ impl Blackboard {
 
     fn init_schema(&self) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        Self::create_schema(&mut conn)
+    }
+
+    fn create_schema(conn: &mut Connection) -> Result<(), DbError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "
@@ -487,6 +659,18 @@ impl Blackboard {
                 strikes INTEGER NOT NULL,
                 health_stamp TEXT
             );
+
+            -- Cooldowns of per-request model overrides, keyed by a digest of
+            -- the model name. Older binaries ignore this table, so it needs no
+            -- schema version bump. Expired rows are purged on admission.
+            CREATE TABLE IF NOT EXISTS override_cooldowns (
+                peer_name TEXT NOT NULL,
+                model_key TEXT NOT NULL,
+                cooldown_until INTEGER NOT NULL,
+                PRIMARY KEY (peer_name, model_key)
+            );
+            -- Unreleased builds of model overrides stored raw model names.
+            DROP TABLE IF EXISTS model_cooldowns;
             ",
         )?;
         // Development builds created the table without the health stamp.
@@ -543,6 +727,10 @@ impl Blackboard {
 
     pub fn ensure_peers(&self, peer_names: &[String]) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        Self::insert_peers(&conn, peer_names)
+    }
+
+    fn insert_peers(conn: &Connection, peer_names: &[String]) -> Result<(), DbError> {
         let now = Utc::now().to_rfc3339();
         for name in peer_names {
             conn.execute(
@@ -581,7 +769,29 @@ impl Blackboard {
         lease_secs: u64,
         wait: Option<&PeerWait<'_>>,
     ) -> Result<Admission<'a>, DbError> {
-        self.claim_peer_within(peer, &|| capacity, lease_secs, wait, DEFAULT_LOCK_WAIT)
+        self.claim_peer_within(
+            peer,
+            &|| capacity,
+            SlotRequest::lease(lease_secs),
+            wait,
+            DEFAULT_LOCK_WAIT,
+        )
+    }
+
+    /// Claim for a model override with a fixed capacity and the default lock wait.
+    #[cfg(test)]
+    pub(crate) fn claim_peer_model<'a>(
+        &'a self,
+        peer: &'a str,
+        capacity: u32,
+        model: &str,
+        wait: Option<&PeerWait<'_>>,
+    ) -> Result<Admission<'a>, DbError> {
+        let slot = SlotRequest {
+            lease_secs: 60,
+            model: Some(model),
+        };
+        self.claim_peer_within(peer, &|| capacity, slot, wait, DEFAULT_LOCK_WAIT)
     }
 
     /// Try to take one of `capacity()` slots on `peer`.
@@ -607,11 +817,14 @@ impl Blackboard {
     /// A claim without `wait` waits at most `lock_wait` in total for this
     /// process's connection and the write lock, and fails with `SQLITE_BUSY`
     /// when the connection stays held.
+    ///
+    /// `model` is a per-request model override; while it is cooling down on
+    /// this peer the claim reports `Cooldown` even if the peer is healthy.
     pub(crate) fn claim_peer_within<'a>(
         &'a self,
         peer: &'a str,
         capacity: &dyn CapacitySource,
-        lease_secs: u64,
+        slot: SlotRequest<'_>,
         wait: Option<&PeerWait<'_>>,
         lock_wait: std::time::Duration,
     ) -> Result<Admission<'a>, DbError> {
@@ -638,7 +851,7 @@ impl Blackboard {
                 value: limit,
                 check: (reloads < CAPACITY_RELOADS).then_some(capacity),
             };
-            let result = self.claim_locked(&mut conn, peer, limit, lease_secs, wait);
+            let result = self.claim_locked(&mut conn, peer, limit, slot, wait);
             let restored = conn.busy_timeout(DEFAULT_LOCK_WAIT);
             let admission = result?;
             restored?;
@@ -674,9 +887,10 @@ impl Blackboard {
         conn: &mut Connection,
         peer: &'a str,
         limit: LoadedCapacity<'_>,
-        lease_secs: u64,
+        slot: SlotRequest<'_>,
         wait: Option<&PeerWait<'_>>,
     ) -> Result<Option<Admission<'a>>, DbError> {
+        let SlotRequest { lease_secs, model } = slot;
         let capacity = limit.value;
         let expired = || wait.is_some_and(|wait| Instant::now() >= wait.give_up);
         let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
@@ -703,7 +917,8 @@ impl Blackboard {
             params![peer, millis],
         )?;
         // Join the queue before the cooldown check so that a job waiting out a
-        // short cooldown keeps its place. A leftover entry for another peer
+        // short peer cooldown keeps its place (a model-only cooldown withdraws
+        // the entry again, see below). A leftover entry for another peer
         // (a withdrawal that failed during failover) is moved here with a
         // fresh ticket, so it neither keeps its old place nor holds the old
         // peer's capacity. A poll on the same peer keeps its ticket.
@@ -730,6 +945,31 @@ impl Blackboard {
         if let Some(info) = Self::on_cooldown(&tx, peer, now)? {
             tx.commit()?;
             return Ok(Some(Admission::Cooldown(info)));
+        }
+        // Checked in the lease transaction, so a queued request sees a model
+        // cooldown set by the job that held the slot before it.
+        tx.execute(
+            "DELETE FROM override_cooldowns WHERE cooldown_until <= ?1",
+            [millis],
+        )?;
+        if let Some(until) = model
+            .map(|model| Self::model_cooling(&tx, peer, model, millis))
+            .transpose()?
+            .flatten()
+        {
+            // Only this request is blocked, not the peer. Its ticket would
+            // count ahead of every later request and starve runnable jobs on
+            // an idle peer, so it leaves the queue and rejoins with a fresh
+            // ticket once its model is eligible again.
+            if let Some(wait) = wait {
+                tx.execute("DELETE FROM peer_queue WHERE job_id = ?1", [wait.job_id])?;
+            }
+            tx.commit()?;
+            return Ok(Some(Admission::Cooldown(CooldownInfo {
+                until: DateTime::from_timestamp_millis(until),
+                health: PeerHealth::RateLimited,
+                model_only: true,
+            })));
         }
         let ahead: Vec<String> = {
             let mut stmt = tx.prepare(
@@ -840,6 +1080,29 @@ impl Blackboard {
             && Self::slots_in_use(&conn, peer_name, millis)?.saturating_add(queued) < capacity)
     }
 
+    /// Whether `model` is cooling down on `peer` after an override failure.
+    pub fn model_on_cooldown(&self, peer_name: &str, model: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        Ok(Self::model_cooling(&conn, peer_name, model, Utc::now().timestamp_millis())?.is_some())
+    }
+
+    /// End (epoch millis) of `model`'s active cooldown on `peer_name`.
+    fn model_cooling(
+        conn: &Connection,
+        peer_name: &str,
+        model: &str,
+        now: i64,
+    ) -> Result<Option<i64>, DbError> {
+        Ok(conn
+            .query_row(
+                "SELECT cooldown_until FROM override_cooldowns
+                 WHERE peer_name = ?1 AND model_key = ?2 AND cooldown_until > ?3",
+                params![peer_name, model_key(model), now],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     fn on_cooldown(
         conn: &Connection,
         peer_name: &str,
@@ -870,7 +1133,11 @@ impl Blackboard {
             None if health == PeerHealth::Ready => return Ok(None),
             None => None,
         };
-        Ok(Some(CooldownInfo { until, health }))
+        Ok(Some(CooldownInfo {
+            until,
+            health,
+            model_only: false,
+        }))
     }
 
     pub fn set_peer_health(
@@ -912,6 +1179,13 @@ impl Blackboard {
         match peer_name {
             Some(name) => tx.execute("DELETE FROM peer_timeouts WHERE peer_name = ?1", [name])?,
             None => tx.execute("DELETE FROM peer_timeouts", [])?,
+        };
+        match peer_name {
+            Some(name) => tx.execute(
+                "DELETE FROM override_cooldowns WHERE peer_name = ?1",
+                [name],
+            )?,
+            None => tx.execute("DELETE FROM override_cooldowns", [])?,
         };
         let affected = match peer_name {
             Some(name) => tx.execute(
@@ -1258,7 +1532,13 @@ pub(crate) mod tests {
         let wait = board.peer_wait("peer", "job-a", Utc::now().timestamp_millis() + 100);
         // The capacity check passes at once; the lease write uses up the budget.
         let admission = board
-            .claim_peer_within("peer", &|| 4, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+            .claim_peer_within(
+                "peer",
+                &|| 4,
+                SlotRequest::lease(60),
+                Some(&wait),
+                DEFAULT_LOCK_WAIT,
+            )
             .unwrap();
         assert!(matches!(admission, Admission::TimedOut));
         drop(admission);
@@ -1279,7 +1559,13 @@ pub(crate) mod tests {
             }))
             .unwrap();
         let admission = board
-            .claim_peer_within("peer", &|| 4, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+            .claim_peer_within(
+                "peer",
+                &|| 4,
+                SlotRequest::lease(60),
+                Some(&wait),
+                DEFAULT_LOCK_WAIT,
+            )
             .unwrap();
         assert!(matches!(admission, Admission::TimedOut));
         drop(admission);
@@ -1291,7 +1577,13 @@ pub(crate) mod tests {
         let wait = board.peer_wait("peer", "job-a", far_deadline());
         assert!(matches!(
             board
-                .claim_peer_within("peer", &|| 4, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+                .claim_peer_within(
+                    "peer",
+                    &|| 4,
+                    SlotRequest::lease(60),
+                    Some(&wait),
+                    DEFAULT_LOCK_WAIT
+                )
                 .unwrap(),
             Admission::Granted(_)
         ));
@@ -1312,7 +1604,7 @@ pub(crate) mod tests {
             let result = board.claim_peer_within(
                 "peer",
                 &|| 1,
-                60,
+                SlotRequest::lease(60),
                 None,
                 std::time::Duration::from_millis(200),
             );
@@ -1804,7 +2096,13 @@ pub(crate) mod tests {
             let claim = scope.spawn(|| {
                 report_lock_wait(busy_tx);
                 let admission = board
-                    .claim_peer_within("peer", &capacity, 60, None, DEFAULT_LOCK_WAIT)
+                    .claim_peer_within(
+                        "peer",
+                        &capacity,
+                        SlotRequest::lease(60),
+                        None,
+                        DEFAULT_LOCK_WAIT,
+                    )
                     .unwrap();
                 stop_reporting_lock_wait();
                 matches!(admission, Admission::Busy(BusyInfo { capacity: 1, .. }))
@@ -1842,7 +2140,13 @@ pub(crate) mod tests {
         let capacity = Flapping(AtomicU32::new(0));
         assert!(matches!(
             board
-                .claim_peer_within("peer", &capacity, 60, None, DEFAULT_LOCK_WAIT)
+                .claim_peer_within(
+                    "peer",
+                    &capacity,
+                    SlotRequest::lease(60),
+                    None,
+                    DEFAULT_LOCK_WAIT
+                )
                 .unwrap(),
             Admission::Granted(_)
         ));
@@ -1866,7 +2170,13 @@ pub(crate) mod tests {
             let claim = scope.spawn(|| {
                 let wait = board.peer_wait("peer", "job-a", far_deadline());
                 let admission = board
-                    .claim_peer_within("peer", &stalled, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+                    .claim_peer_within(
+                        "peer",
+                        &stalled,
+                        SlotRequest::lease(60),
+                        Some(&wait),
+                        DEFAULT_LOCK_WAIT,
+                    )
                     .unwrap();
                 matches!(admission, Admission::Granted(_))
             });
@@ -1904,7 +2214,7 @@ pub(crate) mod tests {
         let err = match board.claim_peer_within(
             "peer",
             &|| 1,
-            60,
+            SlotRequest::lease(60),
             None,
             std::time::Duration::from_millis(200),
         ) {
@@ -2100,7 +2410,13 @@ pub(crate) mod tests {
             let start = Instant::now();
             let wait = board.peer_wait("peer", "job-a", Utc::now().timestamp_millis() + 200);
             let admission = board
-                .claim_peer_within("peer", &|| 1, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+                .claim_peer_within(
+                    "peer",
+                    &|| 1,
+                    SlotRequest::lease(60),
+                    Some(&wait),
+                    DEFAULT_LOCK_WAIT,
+                )
                 .unwrap();
             let elapsed = start.elapsed();
             assert!(matches!(admission, Admission::TimedOut));
@@ -2121,7 +2437,13 @@ pub(crate) mod tests {
             4
         };
         let admission = board
-            .claim_peer_within("peer", &stalled, 60, Some(&wait), DEFAULT_LOCK_WAIT)
+            .claim_peer_within(
+                "peer",
+                &stalled,
+                SlotRequest::lease(60),
+                Some(&wait),
+                DEFAULT_LOCK_WAIT,
+            )
             .unwrap();
         assert!(matches!(admission, Admission::TimedOut));
         drop(admission);
@@ -2131,10 +2453,391 @@ pub(crate) mod tests {
         let later = board.peer_wait("peer", "job-a", far_deadline());
         assert!(matches!(
             board
-                .claim_peer_within("peer", &stalled, 60, Some(&later), DEFAULT_LOCK_WAIT)
+                .claim_peer_within(
+                    "peer",
+                    &stalled,
+                    SlotRequest::lease(60),
+                    Some(&later),
+                    DEFAULT_LOCK_WAIT
+                )
                 .unwrap(),
             Admission::Granted(_)
         ));
+    }
+
+    #[test]
+    fn model_cooldown_leaves_peer_and_other_models_available() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        lease.finish_model_cooldown("model-a", 60).unwrap();
+        assert!(board.model_on_cooldown("peer", "model-a").unwrap());
+        assert!(!board.model_on_cooldown("peer", "model-b").unwrap());
+        assert!(!board.model_on_cooldown("other", "model-a").unwrap());
+        // The slot was released and the peer itself is healthy.
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, None).unwrap(),
+            Admission::Granted(_)
+        ));
+        assert_eq!(
+            board.list_peer_states().unwrap()[0].health,
+            PeerHealth::Ready
+        );
+        let Admission::Cooldown(info) = board.claim_peer_model("peer", 2, "model-a", None).unwrap()
+        else {
+            panic!("expected a model cooldown")
+        };
+        assert!(info.model_only);
+        assert!(info.until.is_some_and(|until| until > Utc::now()));
+
+        board.reset_peer_health(Some("peer")).unwrap();
+        assert!(!board.model_on_cooldown("peer", "model-a").unwrap());
+    }
+
+    fn stored_cooldowns(board: &Blackboard) -> Vec<(String, String, i64)> {
+        let conn = board.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT peer_name, model_key, cooldown_until FROM override_cooldowns")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn model_cooldown_stores_a_digest_and_purges_expired_rows() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let model = [
+            "synthetic",
+            "credential",
+            &Uuid::new_v4().simple().to_string(),
+        ]
+        .join("-");
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        lease.finish_model_cooldown(&model, 60).unwrap();
+        let rows = stored_cooldowns(&board);
+        assert_eq!(rows.len(), 1);
+        assert!(!format!("{rows:?}").contains(&model), "{rows:?}");
+        assert_eq!(rows[0].1, model_key(&model));
+        assert!(matches!(
+            board.claim_peer_model("peer", 1, &model, None).unwrap(),
+            Admission::Cooldown(_)
+        ));
+
+        // An expired row is purged by the next admission.
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE override_cooldowns SET cooldown_until = 0", [])
+            .unwrap();
+        assert!(matches!(
+            board.claim_peer_model("peer", 1, &model, None).unwrap(),
+            Admission::Granted(_)
+        ));
+        assert!(stored_cooldowns(&board).is_empty());
+    }
+
+    #[test]
+    fn legacy_raw_model_table_is_dropped() {
+        let dir = tempfile_dir();
+        let path = dir.join("state.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE model_cooldowns (peer_name TEXT, model TEXT,
+                     cooldown_until INTEGER, last_error TEXT);
+                 INSERT INTO model_cooldowns VALUES ('peer', 'raw', 0, 'err');",
+            )
+            .unwrap();
+        let board = Blackboard::open(&path).unwrap();
+        let exists: bool = board
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'model_cooldowns')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!exists);
+        drop(board);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_claim_sees_a_model_cooldown_set_after_it_started_waiting() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let Admission::Granted(active) =
+            board.claim_peer_model("peer", 1, "model-a", None).unwrap()
+        else {
+            panic!("expected lease")
+        };
+        let same = board.peer_wait("peer", "same", far_deadline());
+        assert!(matches!(
+            board
+                .claim_peer_model("peer", 1, "model-a", Some(&same))
+                .unwrap(),
+            Admission::Busy(_)
+        ));
+        // The active job releases its slot with a cooldown on its model.
+        active.finish_model_cooldown("model-a", 60).unwrap();
+        assert!(matches!(
+            board
+                .claim_peer_model("peer", 1, "model-a", Some(&same))
+                .unwrap(),
+            Admission::Cooldown(CooldownInfo {
+                model_only: true,
+                ..
+            })
+        ));
+        drop(same);
+        // Another model still gets the slot.
+        let other = board.peer_wait("peer", "other", far_deadline());
+        assert!(matches!(
+            board
+                .claim_peer_model("peer", 1, "model-b", Some(&other))
+                .unwrap(),
+            Admission::Granted(_)
+        ));
+    }
+
+    fn queue_rows(board: &Blackboard) -> Vec<String> {
+        let conn = board.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT job_id FROM peer_queue ORDER BY ticket")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn job_waiting_out_a_model_cooldown_does_not_hold_back_runnable_jobs() {
+        // Regression: the waiting job's ticket counted ahead of every later
+        // request, so a single-slot idle peer refused healthy jobs.
+        let board = Blackboard::open_in_memory().unwrap();
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        lease.finish_model_cooldown("model-a", 60).unwrap();
+
+        // Still waiting (its guard is alive) while its model cools down.
+        let cooling = board.peer_wait("peer", "cooling", far_deadline());
+        assert!(matches!(
+            board
+                .claim_peer_model("peer", 1, "model-a", Some(&cooling))
+                .unwrap(),
+            Admission::Cooldown(CooldownInfo {
+                model_only: true,
+                ..
+            })
+        ));
+        assert!(queue_rows(&board).is_empty(), "{:?}", queue_rows(&board));
+        assert!(board.is_peer_available("peer", 1).unwrap());
+        assert_eq!(board.list_peer_states().unwrap()[0].queue_length, 0);
+
+        // A queued job for the default model and an immediate claim both run.
+        let plain = board.peer_wait("peer", "plain", far_deadline());
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, Some(&plain)).unwrap()
+        else {
+            panic!("expected the queued default-model job to run")
+        };
+        drop(lease);
+        drop(plain);
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected the immediate claim to run")
+        };
+        drop(lease);
+
+        // Once the model is eligible again the waiting job rejoins and runs.
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE override_cooldowns SET cooldown_until = 0", [])
+            .unwrap();
+        assert!(matches!(
+            board
+                .claim_peer_model("peer", 1, "model-a", Some(&cooling))
+                .unwrap(),
+            Admission::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn job_waiting_out_a_peer_cooldown_keeps_its_place() {
+        // The peer-wide cooldown keeps FIFO: the earlier waiter stays ahead.
+        let board = Blackboard::open_in_memory().unwrap();
+        board
+            .set_peer_health("peer", PeerHealth::RateLimited, Some(60), None)
+            .unwrap();
+        let first = board.peer_wait("peer", "first", far_deadline());
+        let second = board.peer_wait("peer", "second", far_deadline());
+        for wait in [&first, &second] {
+            assert!(matches!(
+                board.claim_peer("peer", 1, 60, Some(wait)).unwrap(),
+                Admission::Cooldown(CooldownInfo {
+                    model_only: false,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(queue_rows(&board), ["first", "second"]);
+        board.reset_peer_health(Some("peer")).unwrap();
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&second)).unwrap(),
+            Admission::Busy(BusyInfo { rank: 1, .. })
+        ));
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&first)).unwrap(),
+            Admission::Granted(_)
+        ));
+    }
+
+    fn bound(deadline: Instant) -> StartupBound<'static> {
+        StartupBound {
+            deadline,
+            cancelled: &|| false,
+        }
+    }
+
+    #[test]
+    fn startup_lock_wait_is_bounded() {
+        let dir = tempfile_dir();
+        let path = dir.join("state.db");
+        drop(Blackboard::open(&path).unwrap());
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_millis(300);
+        let err = Blackboard::open_until(&path, Some(bound(deadline)))
+            .err()
+            .expect("a locked database must not open");
+        assert!(err.is_busy(), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(2000));
+        holder.execute_batch("ROLLBACK").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_with_a_deadline_beyond_sqlite_wait_limit_opens() {
+        // u32::MAX seconds in milliseconds exceeds SQLite's i32 busy timeout.
+        let dir = tempfile_dir();
+        let path = dir.join("state.db");
+        let far = Instant::now() + std::time::Duration::from_secs(u32::MAX as u64);
+        let board = Blackboard::open_until(&path, Some(bound(far))).unwrap();
+        board
+            .ensure_peers_until(&["peer".to_owned()], bound(far))
+            .unwrap();
+        board.restore_lock_wait().unwrap();
+        assert!(board.is_peer_available("peer", 1).unwrap());
+        drop(board);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_cancellation_ends_a_lock_wait_promptly() {
+        let dir = tempfile_dir();
+        let path = dir.join("state.db");
+        drop(Blackboard::open(&path).unwrap());
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let cancel_at = started + std::time::Duration::from_millis(400);
+        let cancelled = || Instant::now() >= cancel_at;
+        let bound = StartupBound {
+            deadline: started + std::time::Duration::from_secs(60),
+            cancelled: &cancelled,
+        };
+        let err = Blackboard::open_until(&path, Some(bound))
+            .err()
+            .expect("a cancelled startup must not open");
+        assert!(matches!(err, DbError::Cancelled), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // Peer registration honours the same cancellation.
+        holder.execute_batch("ROLLBACK").unwrap();
+        let board = Blackboard::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let err = board
+            .ensure_peers_until(&["peer".to_owned()], bound)
+            .unwrap_err();
+        assert!(matches!(err, DbError::Cancelled), "{err}");
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(board);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_waits_past_the_default_lock_wait_within_the_deadline() {
+        // Warm database whose write lock outlives the 5 s default wait but is
+        // released before the caller's deadline.
+        let dir = tempfile_dir();
+        let path = dir.join("state.db");
+        drop(Blackboard::open(&path).unwrap());
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let hold = DEFAULT_LOCK_WAIT + std::time::Duration::from_millis(1500);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(hold);
+            holder.execute_batch("ROLLBACK").unwrap();
+        });
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_secs(15);
+        let board = Blackboard::open_until(&path, Some(bound(deadline)))
+            .expect("startup must wait while the deadline leaves time");
+        assert!(started.elapsed() >= hold, "{:?}", started.elapsed());
+        release.join().unwrap();
+        board.restore_lock_wait().unwrap();
+        drop(board);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reset_is_atomic_across_both_cooldown_stores() {
+        let dir = tempfile_dir();
+        let path = dir.join("state.db");
+        let board = Blackboard::open(&path).unwrap();
+        board
+            .set_peer_health("peer", PeerHealth::RateLimited, Some(60), None)
+            .unwrap();
+        let Admission::Granted(lease) = board.claim_peer("other", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        lease.finish_model_cooldown("model-a", 60).unwrap();
+        drop(lease);
+
+        // A reset that cannot take the write lock changes neither store.
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        assert!(board.reset_peer_health(None).is_err());
+        holder.execute_batch("ROLLBACK").unwrap();
+        board.restore_lock_wait().unwrap();
+        assert!(board.model_on_cooldown("other", "model-a").unwrap());
+        assert_eq!(stored_cooldowns(&board).len(), 1);
+
+        board.reset_peer_health(None).unwrap();
+        assert!(!board.model_on_cooldown("other", "model-a").unwrap());
+        assert!(board.is_peer_available("peer", 1).unwrap());
+        drop(board);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn tempfile_dir() -> PathBuf {
