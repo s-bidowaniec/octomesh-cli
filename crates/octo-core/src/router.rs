@@ -262,22 +262,22 @@ impl MeshRouter {
             });
         }
 
-        // A role name is not a peer identity. The empty caller never matched
-        // a role name on main, so a role named "" reaches candidate filtering,
-        // which skips `[peers.""]` and keeps any other eligible member.
-        let is_role = self.config.roles.contains_key(&req.target);
-        let empty_role = req.caller.is_empty() && is_role;
-        if !empty_role && self.is_self(req, &req.target) {
-            return Err(MeshError::SelfInvocation {
-                caller: req.caller.clone(),
-            });
-        }
-        // A role target is checked per resolved peer below and in `route_inner`,
-        // so an ancestor member is skipped and an eligible member still runs.
-        if !is_role && self.ancestors.iter().any(|a| a == &req.target) {
-            return Err(MeshError::AncestorLoop {
-                peer: req.target.clone(),
-            });
+        // A role name is not a peer identity: a role target is checked per
+        // resolved peer below and in `route_inner`, so a member that is the
+        // caller or an ancestor is skipped and another eligible member runs.
+        // For a direct target, an ancestor loop is reported before the
+        // self-call policy, so the error does not depend on mode or policy.
+        if !self.config.roles.contains_key(&req.target) {
+            if self.ancestors.iter().any(|a| a == &req.target) {
+                return Err(MeshError::AncestorLoop {
+                    peer: req.target.clone(),
+                });
+            }
+            if self.is_self(req, &req.target) {
+                return Err(MeshError::SelfInvocation {
+                    caller: req.caller.clone(),
+                });
+            }
         }
 
         let mut candidates = self

@@ -36,6 +36,24 @@
     "chain": ["human"]
   },
   {
+    "name": "an integral float version is version 1",
+    "json": "{\"v\":1.0,\"chain\":[\"primary\"]}",
+    "legacy": null,
+    "chain": ["primary"]
+  },
+  {
+    "name": "fields as an array are not a payload",
+    "json": "[1,[\"primary\"]]",
+    "legacy": null,
+    "chain": []
+  },
+  {
+    "name": "fields as an array fall back to the legacy value",
+    "json": "[1,[\"primary\"]]",
+    "legacy": "human",
+    "chain": ["human"]
+  },
+  {
     "name": "unsupported version falls back to the legacy value",
     "json": "{\"v\":2,\"chain\":[\"x\"]}",
     "legacy": "a, b",

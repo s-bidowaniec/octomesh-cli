@@ -108,10 +108,15 @@ serves the job only when every other member is unavailable. A role whose
 only member is `""` is still refused at submit time with "no eligible agent
 peer in target", unless `allow_self_agent = true`.
 
-A role whose name matches a peer in the caller chain is no longer refused
-as an ancestor. The check applies to each peer the role resolves to, so an
-ancestor member is skipped and another eligible member serves the job. A
-direct peer target in the chain is still refused before any job exists.
+A role whose name matches the caller or a peer in the caller chain is no
+longer refused by name, in any mode. The checks apply to each peer the role
+resolves to, so the caller's own member and any ancestor member are skipped
+and another eligible member serves the job. For example, a child of
+`primary` (chain `["human", "primary"]`) may now call a role
+`primary = ["backup"]`; before the upgrade it failed with "cannot invoke
+itself". A direct peer target in the chain is still refused before any job
+exists, and it now reports "already in the delegation chain" in every mode
+and under every `allow_self_agent` value, even when it is also the caller.
 
 ## Routing and filesystem access
 
@@ -140,13 +145,17 @@ direct peer target in the chain is still refused before any job exists.
   than its comma join, in which case the comma-separated value wins.
   A JSON value that does not match
   [`schemas/caller-chain.v1.schema.json`](../schemas/caller-chain.v1.schema.json)
-  (malformed, another `v`, or with unknown fields) is ignored, and the
+  (malformed, not an object, another `v`, or with unknown fields) is
+  ignored, and the
   comma-separated value is used. Golden vectors live in
   `schemas/examples/caller-chain/v1/` and
   `tests/contract/fixtures/caller-chain-decode.v1.json`.
 - Anti-loop rules: a peer in the caller chain is never invoked
   again ("already in the delegation chain"), and the depth never exceeds
-  `max_depth`. Quick mode refuses a target with the caller's own name.
+  `max_depth`. This check comes first, so a direct target that is both an
+  ancestor and the caller always reports the ancestor loop. Quick mode
+  refuses a direct target with the caller's own name ("cannot invoke
+  itself"). Role targets are never compared by name; their members are.
   `allow_self_agent` controls agent mode:
   - Unset (the default): a job may name the caller's own peer directly,
     because it runs as a separate process. The child's chain then contains

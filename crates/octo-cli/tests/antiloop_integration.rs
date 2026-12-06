@@ -330,6 +330,80 @@ fn nested_call_to_an_empty_named_role_uses_its_eligible_peer() {
     assert_eq!(mesh.job_count(), 2, "the refused role call created a job");
 }
 
+/// A child of `primary` (chain `[human, primary]`) calls a role named
+/// `primary` that lists only `backup`. The role is checked per member, so
+/// `backup` serves it in quick and agent mode under every policy.
+#[test]
+fn nested_call_to_a_named_role_uses_its_eligible_peer() {
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let mesh = TestMesh::new(policy).with_role("primary", &["backup"]);
+        let child = || {
+            let mut cmd = mesh.command();
+            cmd.env("OCTOMESH_DEFAULT_CALLER", "human")
+                .env("OCTOMESH_DEPTH", "1")
+                .env("OCTOMESH_CALLER_CHAIN", "human,primary")
+                .env(
+                    "OCTOMESH_CALLER_CHAIN_JSON",
+                    r#"{"v":1,"chain":["human","primary"]}"#,
+                );
+            cmd
+        };
+        let quick = child().args(["ask", "primary", "work"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&quick.stdout);
+        assert!(
+            quick.status.success(),
+            "{policy:?}: {}",
+            String::from_utf8_lossy(&quick.stderr)
+        );
+        assert!(
+            stdout.starts_with("[octo] resolved_peer=backup "),
+            "{policy:?}: {stdout}"
+        );
+
+        let agent = child()
+            .args(["ask", "primary", "work", "--mode", "agent", "--working-dir"])
+            .arg(&mesh.work)
+            .output()
+            .unwrap();
+        let (routed, output) = succeeded(&mesh, &submitted_job(agent));
+        assert_eq!(routed["resolved_peer"], "backup", "{policy:?}: {routed}");
+        assert_eq!(
+            output["caller_chain_json"],
+            serde_json::json!(["human", "primary", "backup"])
+        );
+        assert_eq!(mesh.job_count(), 1, "{policy:?}");
+    }
+}
+
+/// A direct call to the last peer of the chain, which is also the effective
+/// caller, reports the ancestor loop in every mode and policy.
+#[test]
+fn direct_call_to_the_calling_ancestor_reports_the_loop() {
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let mesh = TestMesh::new(policy);
+        for mode in ["quick", "agent"] {
+            let refused = mesh
+                .command()
+                .env("OCTOMESH_DEPTH", "1")
+                .env(
+                    "OCTOMESH_CALLER_CHAIN_JSON",
+                    r#"{"v":1,"chain":["human","primary"]}"#,
+                )
+                .args(["ask", "primary", "work", "--mode", mode, "--working-dir"])
+                .arg(&mesh.work)
+                .output()
+                .unwrap();
+            assert!(!refused.status.success(), "{policy:?} {mode}");
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                stderr.contains("peer 'primary' is already in the delegation chain"),
+                "{policy:?} {mode}: {stderr}"
+            );
+        }
+        assert_eq!(mesh.job_count(), 0, "{policy:?}");
+    }
+}
+
 /// `--caller ""` names `[peers.""]`. A role that resolves only to that peer is
 /// refused before any job exists, unless self-delegation is opted in.
 #[test]

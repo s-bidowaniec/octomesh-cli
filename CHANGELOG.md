@@ -33,9 +33,13 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   `allow_self_agent` is unset or `false`, and `true` moves it to the end of
   the role. This can change the selected peer: a role such as
   `["", "backup"]` ran the empty peer before and now runs `backup`.
-  A role target is no longer refused because its name matches a peer in the
-  caller chain. Its members are checked individually, so an eligible member
-  still serves it. A direct peer in the chain is still refused at once.
+  A role target is no longer refused because its name matches the caller or
+  a peer in the caller chain, in any mode. Its members are checked
+  individually, so an eligible member still serves it (for example a role
+  `primary = ["backup"]` called from a child of `primary`). A direct peer in
+  the chain is still refused at once and reports "already in the delegation
+  chain" in every mode and policy, even when it is also the caller.
+  See [ADR 0002](docs/adr/0002-agent-self-delegation-routing.md).
 - Child processes also receive `OCTOMESH_CALLER_CHAIN_JSON`, a lossless form
   of the caller chain specified by `schemas/caller-chain.v1.schema.json`,
   with golden vectors under `schemas/examples/caller-chain/v1/`. Peer names

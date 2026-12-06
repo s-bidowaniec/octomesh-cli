@@ -1,6 +1,6 @@
 //! Encode and decode the caller chain passed to child processes.
 
-use serde::Deserialize;
+use serde_json::Value;
 
 /// Legacy comma-separated caller chain. Lossy for peer names that contain a
 /// comma or leading/trailing whitespace; kept for existing sessions and tools.
@@ -23,17 +23,8 @@ pub fn encode_caller_chain_json(chain: &[String]) -> String {
 /// schema, including one with unknown fields, is ignored. Otherwise the legacy
 /// value is split on commas.
 pub fn decode_caller_chain(json: Option<&str>, legacy: Option<&str>) -> Vec<String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Encoded {
-        v: u32,
-        chain: Vec<String>,
-    }
     // Keep every element, including the empty name that `[peers.""]` allows.
-    let lossless = json
-        .and_then(|raw| serde_json::from_str::<Encoded>(raw).ok())
-        .filter(|encoded| encoded.v == 1)
-        .map(|encoded| encoded.chain);
+    let lossless = json.and_then(decode_v1);
     match (lossless, legacy) {
         (Some(chain), None) => chain,
         (Some(chain), Some(raw)) if raw == chain.join(",") => chain,
@@ -47,11 +38,31 @@ pub fn decode_caller_chain(json: Option<&str>, legacy: Option<&str>) -> Vec<Stri
     }
 }
 
+/// The chain of a payload that is valid against `caller-chain.v1.schema.json`.
+///
+/// Checks the JSON value itself rather than deriving a struct, because serde
+/// would also accept a struct as an array (`[1, ["x"]]`) and its `u32` would
+/// refuse `1.0`, which JSON Schema treats as the integer 1.
+fn decode_v1(raw: &str) -> Option<Vec<String>> {
+    let Value::Object(fields) = serde_json::from_str::<Value>(raw).ok()? else {
+        return None;
+    };
+    if fields.len() != 2 || fields.get("v")?.as_f64()? != 1.0 {
+        return None;
+    }
+    fields
+        .get("chain")?
+        .as_array()?
+        .iter()
+        .map(|name| name.as_str().map(String::from))
+        .collect()
+}
+
 /// Tests against the golden vectors shared with `tests/contract`.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
+    use serde::Deserialize;
     use std::path::{Path, PathBuf};
 
     fn repo_root() -> PathBuf {
@@ -92,12 +103,15 @@ mod tests {
                 expected,
                 "{path:?}"
             );
-            let encoded = encode_caller_chain_json(&expected);
-            assert_eq!(
-                serde_json::from_str::<Value>(&encoded).unwrap(),
-                serde_json::from_str::<Value>(&raw).unwrap(),
-                "{path:?}"
-            );
+            // The encoder writes `v` as the integer 1, which the schema also
+            // calls integral examples such as `1.0`.
+            let encoded =
+                serde_json::from_str::<Value>(&encode_caller_chain_json(&expected)).unwrap();
+            let golden = serde_json::from_str::<Value>(&raw).unwrap();
+            assert_eq!(encoded["v"], 1, "{path:?}");
+            assert_eq!(golden["v"].as_f64(), Some(1.0), "{path:?}");
+            assert_eq!(encoded["chain"], golden["chain"], "{path:?}");
+            assert_eq!(encoded.as_object().unwrap().len(), 2, "{path:?}");
         }
     }
 

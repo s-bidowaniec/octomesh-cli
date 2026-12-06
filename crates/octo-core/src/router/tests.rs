@@ -168,17 +168,61 @@ fn allowed_self_role_orders_caller_last() {
     nested.validate_request(&role).unwrap();
 }
 
+/// A role named like the caller is checked per member, as every role is: the
+/// caller's own member is skipped and another eligible member serves it.
 #[test]
 fn role_named_like_the_caller_is_not_a_direct_self_call() {
-    let mut router = mesh("", 0, &[]);
-    router
-        .config
-        .roles
-        .insert("primary".into(), vec!["primary".into(), "backup".into()]);
-    let err = router
-        .validate_request(&request("primary", RequestMode::Agent))
-        .unwrap_err();
-    assert!(matches!(err, MeshError::SelfInvocation { .. }), "{err:?}");
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let mut router = mesh(policy, 0, &[]);
+        router
+            .config
+            .roles
+            .insert("primary".into(), vec!["primary".into(), "backup".into()]);
+        let agent = request("primary", RequestMode::Agent);
+        router.validate_request(&agent).unwrap();
+        let quick = request("primary", RequestMode::Quick);
+        router.validate_request(&quick).unwrap();
+        assert!(router.is_self(&quick, "primary"), "{policy:?}");
+        assert!(!router.is_self(&quick, "backup"), "{policy:?}");
+    }
+}
+
+/// A child of `primary` (chain `[human, primary]`, so caller `primary`) may
+/// call a role named `primary` whose member is not in the chain.
+#[test]
+fn nested_named_role_uses_its_eligible_member() {
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let mut router = mesh(policy, 1, &["human", "primary"]);
+        router
+            .config
+            .roles
+            .insert("primary".into(), vec!["backup".into()]);
+        for mode in [RequestMode::Agent, RequestMode::Quick] {
+            let req = request("primary", mode);
+            router
+                .validate_request(&req)
+                .unwrap_or_else(|err| panic!("{policy:?} {mode:?}: {err:?}"));
+            assert_eq!(router.candidates(&req).unwrap(), ["backup"]);
+        }
+    }
+}
+
+/// A direct target that is both the caller and an ancestor reports the
+/// ancestor loop under every mode and policy.
+#[test]
+fn ancestor_loop_takes_priority_over_the_self_call_policy() {
+    for policy in ["", "allow_self_agent = false", "allow_self_agent = true"] {
+        let router = mesh(policy, 1, &["human", "primary"]);
+        for mode in [RequestMode::Agent, RequestMode::Quick] {
+            let err = router
+                .validate_request(&request("primary", mode))
+                .unwrap_err();
+            assert!(
+                matches!(&err, MeshError::AncestorLoop { peer } if peer == "primary"),
+                "{policy:?} {mode:?}: {err:?}"
+            );
+        }
+    }
 }
 
 /// An empty caller names `[peers.""]` when that peer exists, at submit

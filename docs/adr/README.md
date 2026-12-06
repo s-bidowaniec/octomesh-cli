@@ -5,6 +5,7 @@ Decisions that others depend on (interfaces, formats, dependencies, deviations f
 | ADR | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-adopt-platform-contract.md) | Adopt repo-standard/1 | Proposed |
+| [0002](0002-agent-self-delegation-routing.md) | Agent-mode self-delegation and lossless caller chains | Proposed |
 
 ## Process
 
