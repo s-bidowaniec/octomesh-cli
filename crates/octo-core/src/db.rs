@@ -122,10 +122,29 @@ pub(crate) struct PeerWait<'a> {
     deadline: i64,
 }
 
+/// Why a peer cannot take work right now because of its health state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CooldownInfo {
+    /// End of the cooldown, or `None` for an unhealthy peer without an expiry.
+    pub(crate) until: Option<DateTime<Utc>>,
+    pub(crate) last_error: Option<String>,
+}
+
+/// Slot usage seen by a claim that found no free slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BusyInfo {
+    pub(crate) slots_in_use: u32,
+    pub(crate) capacity: u32,
+    /// Live queue entries for the peer, including the caller's own entry.
+    pub(crate) queued: u32,
+    /// Live queue entries ahead of the caller.
+    pub(crate) rank: u32,
+}
+
 pub(crate) enum Admission<'a> {
     Granted(PeerLease<'a>),
-    Busy,
-    Cooldown,
+    Busy(BusyInfo),
+    Cooldown(CooldownInfo),
     TimedOut,
 }
 
@@ -342,20 +361,28 @@ impl Blackboard {
         Ok(())
     }
 
+    /// Prepare a queue entry that expires at `deadline_millis` (Unix epoch).
     pub(crate) fn peer_wait<'a>(
         &'a self,
         peer: &'a str,
         job_id: &'a str,
-        queue_timeout_secs: u64,
+        deadline_millis: i64,
     ) -> PeerWait<'a> {
         PeerWait {
             board: self,
             peer,
             job_id,
-            deadline: Utc::now().timestamp_millis() + queue_timeout_secs as i64 * 1000,
+            deadline: deadline_millis,
         }
     }
 
+    /// Try to take one of `capacity` slots on `peer`.
+    ///
+    /// A queued claim (`wait` set) is granted when the occupied slots plus the
+    /// live queue entries ahead of it stay below `capacity`. A worker that
+    /// still uses an older, lower capacity therefore delays only itself, and
+    /// workers with the same capacity view are admitted in FIFO order. A
+    /// claim without `wait` never takes a slot that queued work could use.
     pub(crate) fn claim_peer<'a>(
         &'a self,
         peer: &'a str,
@@ -370,9 +397,6 @@ impl Blackboard {
         if wait.is_some_and(|wait| wait.deadline <= millis) {
             return Ok(Admission::TimedOut);
         }
-        if Self::on_cooldown(&tx, peer, now)? {
-            return Ok(Admission::Cooldown);
-        }
         tx.execute(
             "DELETE FROM peer_leases WHERE peer_name = ?1 AND expires_at <= ?2",
             params![peer, millis],
@@ -381,32 +405,58 @@ impl Blackboard {
             "DELETE FROM peer_queue WHERE peer_name = ?1 AND expires_at <= ?2",
             params![peer, millis],
         )?;
-        if let Some(wait) = wait {
-            tx.execute(
-                "INSERT INTO peer_queue (job_id, peer_name, expires_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(job_id) DO NOTHING",
-                params![wait.job_id, peer, wait.deadline],
-            )?;
-        }
-        let waiting_job = wait.map(|wait| wait.job_id);
-        let head = loop {
-            let head: Option<String> = tx
-                .query_row(
-                    "SELECT job_id FROM peer_queue WHERE peer_name = ?1 ORDER BY ticket LIMIT 1",
-                    [peer],
+        // Join the queue before the cooldown check so that a job waiting out a
+        // short cooldown keeps its place.
+        let my_ticket: Option<i64> = match wait {
+            Some(wait) => {
+                tx.execute(
+                    "INSERT INTO peer_queue (job_id, peer_name, expires_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(job_id) DO NOTHING",
+                    params![wait.job_id, peer, wait.deadline],
+                )?;
+                tx.query_row(
+                    "SELECT ticket FROM peer_queue WHERE job_id = ?1",
+                    [wait.job_id],
                     |row| row.get(0),
                 )
-                .optional()?;
-            match head.as_deref() {
-                Some(id) if Some(id) != waiting_job && self.worker_is_gone(id) => {
-                    tx.execute("DELETE FROM peer_queue WHERE job_id = ?1", [id])?;
-                }
-                _ => break head,
+                .optional()?
             }
+            None => None,
         };
-        if head.as_deref() != waiting_job || Self::slots_in_use(&tx, peer, millis)? >= capacity {
+        if let Some(info) = Self::on_cooldown(&tx, peer, now)? {
             tx.commit()?;
-            return Ok(Admission::Busy);
+            return Ok(Admission::Cooldown(info));
+        }
+        let ahead: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT job_id FROM peer_queue
+                 WHERE peer_name = ?1 AND (?2 IS NULL OR ticket < ?2) ORDER BY ticket",
+            )?;
+            let rows = stmt.query_map(params![peer, my_ticket], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut rank = 0u32;
+        for id in &ahead {
+            if self.worker_is_gone(id) {
+                tx.execute("DELETE FROM peer_queue WHERE job_id = ?1", [id])?;
+            } else {
+                rank += 1;
+            }
+        }
+        let slots_in_use = Self::slots_in_use(&tx, peer, millis)?;
+        if slots_in_use.saturating_add(rank) >= capacity {
+            let queued = tx.query_row(
+                "SELECT count(*) FROM peer_queue WHERE peer_name = ?1",
+                [peer],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+            return Ok(Admission::Busy(BusyInfo {
+                slots_in_use,
+                capacity,
+                queued,
+                rank,
+            }));
         }
 
         let stamp = Uuid::new_v4().to_string();
@@ -438,46 +488,51 @@ impl Blackboard {
         )?)
     }
 
-    /// Returns availability at the default capacity, including after lease expiry.
-    pub fn is_peer_available(&self, peer_name: &str) -> Result<bool, DbError> {
+    /// Whether a non-queued claim at `capacity` would get a slot now. Expired
+    /// leases and queue entries do not count.
+    pub fn is_peer_available(&self, peer_name: &str, capacity: u32) -> Result<bool, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let now = Utc::now();
-        let queued: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_queue WHERE peer_name = ?1 AND expires_at > ?2)",
-            params![peer_name, now.timestamp_millis()],
+        let millis = now.timestamp_millis();
+        let queued: u32 = conn.query_row(
+            "SELECT count(*) FROM peer_queue WHERE peer_name = ?1 AND expires_at > ?2",
+            params![peer_name, millis],
             |r| r.get(0),
         )?;
-        Ok(!queued
-            && !Self::on_cooldown(&conn, peer_name, now)?
-            && Self::slots_in_use(&conn, peer_name, now.timestamp_millis())?
-                < crate::config::default_max_concurrent(peer_name))
+        Ok(Self::on_cooldown(&conn, peer_name, now)?.is_none()
+            && Self::slots_in_use(&conn, peer_name, millis)?.saturating_add(queued) < capacity)
     }
 
     fn on_cooldown(
         conn: &Connection,
         peer_name: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool, DbError> {
-        let row: Option<(String, Option<String>)> = conn
+    ) -> Result<Option<CooldownInfo>, DbError> {
+        let row: Option<(String, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT health, cooldown_until FROM peer_health WHERE peer_name = ?1",
+                "SELECT health, cooldown_until, last_error FROM peer_health WHERE peer_name = ?1",
                 params![peer_name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
-        match row {
-            None => Ok(false),
-            Some((health, cooldown)) => match cooldown {
-                Some(cd_str) => {
-                    let cd_time = DateTime::parse_from_rfc3339(&cd_str)
-                        .map_err(|_| DbError::TimestampParse(cd_str.clone()))?
-                        .with_timezone(&Utc);
-                    Ok(cd_time > now)
+        let Some((health, cooldown, last_error)) = row else {
+            return Ok(None);
+        };
+        let until = match cooldown {
+            Some(cd_str) => {
+                let cd_time = DateTime::parse_from_rfc3339(&cd_str)
+                    .map_err(|_| DbError::TimestampParse(cd_str.clone()))?
+                    .with_timezone(&Utc);
+                if cd_time <= now {
+                    return Ok(None);
                 }
-                None => Ok(PeerHealth::from_db(&health) != PeerHealth::Ready),
-            },
-        }
+                Some(cd_time)
+            }
+            None if PeerHealth::from_db(&health) == PeerHealth::Ready => return Ok(None),
+            None => None,
+        };
+        Ok(Some(CooldownInfo { until, last_error }))
     }
 
     pub fn set_peer_health(
@@ -803,7 +858,7 @@ mod tests {
         let Admission::Granted(old) = claim() else {
             panic!("expected lease")
         };
-        assert!(matches!(claim(), Admission::Busy));
+        assert!(matches!(claim(), Admission::Busy(_)));
         board
             .conn
             .lock()
@@ -820,7 +875,7 @@ mod tests {
         assert!(!old.renew(60).unwrap());
         old.finish(PeerHealth::Dead, Some(60), None).unwrap();
         drop(old);
-        assert!(matches!(claim(), Admission::Busy));
+        assert!(matches!(claim(), Admission::Busy(_)));
 
         current.finish(PeerHealth::Ready, None, None).unwrap();
         assert!(matches!(claim(), Admission::Granted(_)));
@@ -840,7 +895,7 @@ mod tests {
             .finish(PeerHealth::Dead, Some(60), Some("invalid API key"))
             .unwrap();
         second.finish(PeerHealth::Ready, None, None).unwrap();
-        assert!(matches!(claim(), Admission::Cooldown));
+        assert!(matches!(claim(), Admission::Cooldown(_)));
         let state = board.list_peer_states().unwrap().remove(0);
         assert_eq!(state.health, PeerHealth::Dead);
         assert_eq!(state.slots_in_use, 0);
@@ -870,7 +925,7 @@ mod tests {
         board.init_schema().unwrap();
         assert!(matches!(
             board.claim_peer("working", 1, 60, None).unwrap(),
-            Admission::Busy
+            Admission::Busy(_)
         ));
         assert!(matches!(
             board.claim_peer("expired", 1, 60, None).unwrap(),
@@ -878,7 +933,159 @@ mod tests {
         ));
         assert!(matches!(
             board.claim_peer("auth", 1, 60, None).unwrap(),
-            Admission::Cooldown
+            Admission::Cooldown(CooldownInfo { until: Some(_), .. })
         ));
+    }
+
+    fn far_deadline() -> i64 {
+        Utc::now().timestamp_millis() + 60_000
+    }
+
+    #[test]
+    fn stale_capacity_head_does_not_block_later_waiter() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let Admission::Granted(_running) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        let wait_a = board.peer_wait("peer", "job-a", far_deadline());
+        let wait_b = board.peer_wait("peer", "job-b", far_deadline());
+        // Job A still sees the old capacity of 1 and stays queued.
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&wait_a)).unwrap(),
+            Admission::Busy(_)
+        ));
+        // Job B sees the raised capacity and takes a free slot behind A.
+        let Admission::Granted(_admitted) = board.claim_peer("peer", 3, 60, Some(&wait_b)).unwrap()
+        else {
+            panic!("expected job B to be admitted")
+        };
+        let state = board.list_peer_states().unwrap().remove(0);
+        assert_eq!((state.slots_in_use, state.queue_length), (2, 1));
+    }
+
+    #[test]
+    fn non_queued_claim_respects_queue_but_uses_spare_slots() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let Admission::Granted(_running) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        let wait = board.peer_wait("peer", "job-a", far_deadline());
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&wait)).unwrap(),
+            Admission::Busy(_)
+        ));
+        // One lease plus one queued job leave one spare slot at capacity 3.
+        assert!(matches!(
+            board.claim_peer("peer", 3, 60, None).unwrap(),
+            Admission::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn non_queued_claim_does_not_jump_the_queue() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let Admission::Granted(_running) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        let wait = board.peer_wait("peer", "job-a", far_deadline());
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&wait)).unwrap(),
+            Admission::Busy(_)
+        ));
+        assert!(matches!(
+            board.claim_peer("peer", 2, 60, None).unwrap(),
+            Admission::Busy(_)
+        ));
+    }
+
+    #[test]
+    fn queued_claim_keeps_its_place_through_a_cooldown() {
+        let board = Blackboard::open_in_memory().unwrap();
+        board
+            .set_peer_health("peer", PeerHealth::RateLimited, Some(30), Some("quota"))
+            .unwrap();
+        let wait = board.peer_wait("peer", "job-a", far_deadline());
+        let Admission::Cooldown(info) = board.claim_peer("peer", 1, 60, Some(&wait)).unwrap()
+        else {
+            panic!("expected cooldown")
+        };
+        assert!(info.until.is_some_and(|until| until > Utc::now()));
+        assert_eq!(info.last_error.as_deref(), Some("quota"));
+        assert_eq!(board.list_peer_states().unwrap()[0].queue_length, 1);
+        drop(wait);
+        assert_eq!(board.list_peer_states().unwrap()[0].queue_length, 0);
+    }
+
+    #[test]
+    fn dead_peer_without_expiry_reports_no_until() {
+        let board = Blackboard::open_in_memory().unwrap();
+        board
+            .set_peer_health("peer", PeerHealth::Dead, None, Some("auth"))
+            .unwrap();
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, None).unwrap(),
+            Admission::Cooldown(CooldownInfo { until: None, .. })
+        ));
+        assert!(!board.is_peer_available("peer", 1).unwrap());
+    }
+
+    #[test]
+    fn availability_uses_the_given_capacity() {
+        let board = Blackboard::open_in_memory().unwrap();
+        let leases: Vec<_> = (0..2)
+            .map(|_| match board.claim_peer("peer", 3, 60, None).unwrap() {
+                Admission::Granted(lease) => lease,
+                _ => panic!("expected lease"),
+            })
+            .collect();
+        assert!(board.is_peer_available("peer", 3).unwrap());
+        assert!(!board.is_peer_available("peer", 2).unwrap());
+        drop(leases);
+        assert!(board.is_peer_available("peer", 1).unwrap());
+    }
+
+    #[test]
+    fn waiter_ahead_with_gone_worker_is_pruned_anywhere_in_the_queue() {
+        let root = tempfile_dir();
+        let board = Blackboard::open_in_memory()
+            .unwrap()
+            .with_worker_locks(root.clone());
+        let Admission::Granted(_running) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        let live = Uuid::new_v4().to_string();
+        let gone = Uuid::new_v4().to_string();
+        let me = Uuid::new_v4().to_string();
+        let live_dir = root.join(&live);
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let lock = File::create(live_dir.join(WORKER_LOCK_FILE)).unwrap();
+        lock.lock_exclusive().unwrap();
+        // The live job is at the head, and the job with no worker is second.
+        for (ticket, id) in [(1, &live), (2, &gone)] {
+            board
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO peer_queue (ticket, job_id, peer_name, expires_at)
+                     VALUES (?1, ?2, 'peer', ?3)",
+                    params![ticket, id, far_deadline()],
+                )
+                .unwrap();
+        }
+        let wait = board.peer_wait("peer", &me, far_deadline());
+        let Admission::Busy(info) = board.claim_peer("peer", 2, 60, Some(&wait)).unwrap() else {
+            panic!("expected busy")
+        };
+        assert_eq!(info.rank, 1);
+        assert_eq!(info.queued, 2);
+        drop(lock);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("octo-core-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

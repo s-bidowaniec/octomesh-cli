@@ -45,6 +45,12 @@ if req["prompt"].startswith("gate-"):
         time.sleep(0.02)
     if req["prompt"] == "gate-abandoned" and req["peer"] == "primary":
         status = "EXEC_ERROR"
+    if req["prompt"] == "gate-ratelimit" and req["peer"] == "primary":
+        status = "RATE_LIMITED"
+        error = "quota exhausted"
+if req["prompt"] == "ratelimit-hint":
+    status = "RATE_LIMITED"
+    error = "quota exhausted. Resets in 4m59s"
 if req["prompt"] == "break-event-log":
     job_dir = next((directory.parent / ".octomesh" / "state.db.jobs").iterdir())
     log = job_dir / "events.jsonl"
@@ -207,8 +213,12 @@ fn submitted_job(output: Output) -> String {
     decode(output)["job_id"].as_str().unwrap().to_owned()
 }
 
-fn eventually<T>(mut inspect: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(25);
+fn eventually<T>(inspect: impl FnMut() -> Option<T>) -> T {
+    within(Duration::from_secs(25), inspect)
+}
+
+fn within<T>(limit: Duration, mut inspect: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(result) = inspect() {
             return result;
@@ -763,17 +773,15 @@ fn supervisor_times_out_a_hung_runner_and_then_fails_over() {
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0]["status"], "TIMEOUT");
     assert_eq!(attempts[1]["status"], "OK");
+    // A slow agent run is not a quota signal, so the peer stays available.
     let mut mcp = Mcp::start(&mesh);
     let status = mcp_json(&mcp.call("mesh_status", json!({})));
     assert_eq!(status["peers"][1]["peer_name"], "primary");
-    assert_eq!(status["peers"][1]["health"], "rate_limited");
-    assert!(status["peers"][1]["cooldown_until"].is_string());
+    assert_eq!(status["peers"][1]["health"], "ready");
+    assert!(status["peers"][1]["cooldown_until"].is_null());
     let next = mesh.ask("coder", "after-timeout");
     let result = mesh.result(&next, "succeeded");
-    assert_eq!(
-        result["outcome"]["result"]["attempts"][0]["skipped_cooldown"],
-        true
-    );
+    assert_eq!(result["outcome"]["result"]["resolved_peer"], "primary");
 }
 
 #[test]
@@ -808,4 +816,160 @@ fn configured_memory_limit_wraps_and_stops_a_user_scope() {
         "--user --scope --quiet --collect --unit {unit} -p MemoryMax=768M --"
     )));
     assert!(log.contains(&format!("--user stop {unit}")));
+}
+
+fn set_config(mesh: &TestMesh, from: &str, to: &str) {
+    let file = mesh.root.path().join("octomesh.toml");
+    let config = fs::read_to_string(&file).unwrap();
+    assert!(config.contains(from), "{config}");
+    fs::write(file, config.replace(from, to)).unwrap();
+}
+
+fn status_line(mesh: &TestMesh, peer: &str) -> String {
+    let output = mesh.command().arg("status").output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with(&format!("  {peer} ")))
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn raising_max_concurrent_admits_queued_jobs_without_release() {
+    let mesh = TestMesh::new();
+    mesh.configure("", "max_concurrent = 1");
+    let gates = ["gate-live-1", "gate-live-2", "gate-live-3"];
+    let first = mesh.ask("primary", gates[0]);
+    mesh.gate_pids(gates[0]);
+    let second = mesh.ask("primary", gates[1]);
+    mesh.queued(&second);
+    let third = mesh.ask("primary", gates[2]);
+    mesh.queued(&third);
+
+    // Running workers pick up the new capacity without any slot being released.
+    set_config(&mesh, "max_concurrent = 1", "max_concurrent = 3");
+    for gate in &gates[1..] {
+        within(Duration::from_secs(6), || {
+            mesh.work.join(format!("{gate}.pid")).exists().then_some(())
+        });
+    }
+    for id in [&first, &second, &third] {
+        assert_eq!(mesh.job("status", id)["state"], "running");
+    }
+    assert!(status_line(&mesh, "primary").contains("slots=3/3 queued=0"));
+    for gate in gates {
+        mesh.release(gate);
+    }
+    for id in [first, second, third] {
+        mesh.result(&id, "succeeded");
+    }
+}
+
+#[test]
+fn queued_job_waits_through_short_cooldown() {
+    let mesh = TestMesh::new();
+    mesh.configure("", "cooldown_secs = 2");
+    let limited = mesh.ask("primary", "gate-ratelimit");
+    mesh.gate_pids("gate-ratelimit");
+    let waiting = mesh.ask("primary", "after-cooldown");
+    mesh.queued(&waiting);
+    mesh.release("gate-ratelimit");
+    mesh.result(&limited, "failed");
+    let result = mesh.result(&waiting, "succeeded");
+    assert_eq!(result["outcome"]["result"]["resolved_peer"], "primary");
+    let log = fs::read_to_string(mesh.logs(&waiting).join("events.jsonl")).unwrap();
+    assert!(log.contains("cooldown_wait until="), "{log}");
+}
+
+#[test]
+fn cooldown_past_queue_deadline_fails_fast_with_until() {
+    let mesh = TestMesh::new();
+    mesh.configure("queue_timeout_secs = 5", "cooldown_secs = 3600");
+    let limited = mesh.ask("primary", "gate-ratelimit");
+    mesh.gate_pids("gate-ratelimit");
+    let waiting = mesh.ask("primary", "after-cooldown");
+    mesh.queued(&waiting);
+    let start = Instant::now();
+    mesh.release("gate-ratelimit");
+    mesh.result(&limited, "failed");
+    let result = mesh.result(&waiting, "failed");
+    assert!(start.elapsed() < Duration::from_secs(2), "{result}");
+    let error = result["outcome"]["error"].as_str().unwrap();
+    assert!(error.contains("cooldown until"), "{error}");
+    assert!(error.contains("quota exhausted"), "{error}");
+}
+
+#[test]
+fn agent_timeout_does_not_cool_down_peer() {
+    let mesh = TestMesh::new();
+    set_config(&mesh, "agent_timeout_secs = 40", "agent_timeout_secs = 1");
+    let hung = mesh.ask("primary", "hang");
+    let pid = descendant_pid(&mesh.work);
+    let result = mesh.result(&hung, "failed");
+    assert_process_stopped(pid);
+    assert!(result["outcome"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("Timeout"));
+    let line = status_line(&mesh, "primary");
+    assert!(line.contains("health=ready"), "{line}");
+    assert!(line.contains("cooldown=-"), "{line}");
+    let start = Instant::now();
+    let next = mesh.ask("primary", "after-timeout");
+    let result = mesh.result(&next, "succeeded");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let attempts = result["outcome"]["result"]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["status"], "OK");
+}
+
+#[test]
+fn rate_limit_reset_hint_extends_cooldown() {
+    let mesh = TestMesh::new();
+    mesh.configure("", "cooldown_secs = 180");
+    let id = mesh.ask("primary", "ratelimit-hint");
+    mesh.result(&id, "failed");
+    let line = status_line(&mesh, "primary");
+    let until = line
+        .split("cooldown=until ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no cooldown in {line}"));
+    let until = chrono::DateTime::parse_from_rfc3339(until).unwrap();
+    let remaining = (until.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+    assert!((285..=300).contains(&remaining), "{line}");
+}
+
+#[test]
+fn role_chain_queue_deadline_is_per_job() {
+    let mesh = TestMesh::new();
+    mesh.configure("queue_timeout_secs = 2", "cooldown_secs = 3600");
+    let limited = mesh.ask("primary", "gate-ratelimit");
+    mesh.gate_pids("gate-ratelimit");
+    let busy = mesh.ask("backup", "gate-busy");
+    mesh.gate_pids("gate-busy");
+
+    let start = Instant::now();
+    let waiting = mesh.ask("coder", "gate-waiting");
+    mesh.queued(&waiting);
+    // The first candidate goes on a long cooldown late in the queue wait. The
+    // second candidate gets only the rest of the job's queue budget.
+    sleep(Duration::from_millis(1800).saturating_sub(start.elapsed()));
+    mesh.release("gate-ratelimit");
+    let result = mesh.result(&waiting, "failed");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(3500),
+        "{elapsed:?} {result}"
+    );
+    assert!(result["outcome"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("queue timeout"));
+    assert!(!mesh.work.join("gate-waiting.pid").exists());
+    mesh.release("gate-busy");
+    mesh.result(&limited, "failed");
+    mesh.result(&busy, "succeeded");
 }

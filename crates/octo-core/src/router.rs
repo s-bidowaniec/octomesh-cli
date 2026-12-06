@@ -1,12 +1,15 @@
 use crate::config::MeshConfig;
-use crate::db::{Admission, Blackboard, DbError, PeerHealth, PeerLease, TaskHistoryRow};
+use crate::db::{
+    Admission, Blackboard, BusyInfo, CooldownInfo, DbError, PeerHealth, PeerLease, TaskHistoryRow,
+};
 use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -68,12 +71,124 @@ fn redact_secrets(text: &str, env: &HashMap<String, String>) -> String {
         .fold(text.to_owned(), |out, value| out.replace(value, "***"))
 }
 
+/// Longest cooldown taken from a reset hint in a rate-limit message.
+const MAX_RESET_HINT_SECS: u64 = 7 * 24 * 3600;
+
+/// Parse a quota reset hint such as `Resets in 4m59s` or `retry after 2h`.
+///
+/// Matching is case-insensitive. The duration is a sequence of `<N>d`, `<N>h`,
+/// `<N>m` and `<N>s` parts; a bare number counts as seconds.
+pub fn parse_reset_hint(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    [
+        "resets in",
+        "reset in",
+        "retry after",
+        "retry-after:",
+        "retry-after",
+    ]
+    .iter()
+    .filter_map(|marker| {
+        let start = lower.find(marker)? + marker.len();
+        parse_duration_parts(&lower[start..])
+    })
+    .next()
+}
+
+fn parse_duration_parts(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut total: u64 = 0;
+    let mut parts = 0;
+    loop {
+        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        }
+        let digits = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if digits == index {
+            break;
+        }
+        let value: u64 = text[digits..index].parse().ok()?;
+        let unit = match bytes.get(index) {
+            Some(b'd') => 86_400,
+            Some(b'h') => 3_600,
+            Some(b'm') if bytes.get(index + 1) != Some(&b's') => 60,
+            Some(b's') => 1,
+            // A bare number is seconds, as in an HTTP Retry-After header.
+            next if parts == 0 && !next.is_some_and(u8::is_ascii_alphabetic) => {
+                return Some(value);
+            }
+            _ => break,
+        };
+        index += 1;
+        total = total.saturating_add(value.saturating_mul(unit));
+        parts += 1;
+    }
+    (parts > 0).then_some(total)
+}
+
+/// Cooldown for a rate-limited peer: the configured cooldown, extended to a
+/// parsed reset hint (capped at seven days).
+fn rate_limit_cooldown(configured: u64, error: &str) -> u64 {
+    parse_reset_hint(error).map_or(configured, |hint| {
+        configured.max(hint.min(MAX_RESET_HINT_SECS))
+    })
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default()
+}
+
+fn busy_detail(info: &BusyInfo) -> String {
+    format!(
+        "Peer busy (slots {}/{}, queued {})",
+        info.slots_in_use, info.capacity, info.queued
+    )
+}
+
+fn cooldown_detail(info: &CooldownInfo) -> String {
+    let until = info.until.map_or_else(
+        || "Peer unavailable until reset".to_owned(),
+        |until| format!("Peer on cooldown until {}", until.to_rfc3339()),
+    );
+    match info.last_error.as_deref().map(first_line) {
+        Some(error) if !error.is_empty() => format!("{until}: {error}"),
+        _ => until,
+    }
+}
+
+/// SQLite reports lock contention between processes; the claim can be retried.
+fn is_contention(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::Sqlite(err) if matches!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    )
+}
+
+/// Sleep for `base` with +/-25 % jitter so queued workers do not poll in step.
+fn jittered(base: Duration) -> Duration {
+    let spread = (Uuid::new_v4().as_u128() % 501) as u64;
+    base * (750 + spread as u32) / 1000
+}
+
+const POLL_MIN: Duration = Duration::from_millis(100);
+const POLL_MAX: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerAttempt {
     pub peer: String,
     pub skipped_cooldown: bool,
     pub status: Option<AdapterErrorCode>,
     pub detail: String,
+    /// End of the cooldown that made the router skip this peer (RFC 3339).
+    #[serde(default)]
+    pub cooldown_until: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +232,15 @@ pub struct MeshRouter {
     min_depth: u32,
     ancestors: Vec<String>,
     callback_env: HashMap<String, String>,
+    live: Mutex<LiveCaps>,
+}
+
+/// Capacities re-read from the config file while the router runs.
+#[derive(Default)]
+struct LiveCaps {
+    stamp: Option<(Option<SystemTime>, u64)>,
+    caps: HashMap<String, u32>,
+    warned: bool,
 }
 
 pub struct AgentRun<'a> {
@@ -178,7 +302,53 @@ impl MeshRouter {
             min_depth: 0,
             ancestors: Vec::new(),
             callback_env: HashMap::new(),
+            live: Mutex::default(),
         }
+    }
+
+    /// Current `max_concurrent` for `peer`.
+    ///
+    /// The value is re-read from the config file whenever its modification
+    /// time or size changes, so raising a limit admits queued jobs at once.
+    /// If the file cannot be read or parsed, the last good value is kept.
+    pub fn capacity(&self, peer: &str) -> u32 {
+        let fallback = self.config.max_concurrent_for_peer(peer);
+        let Some(path) = &self.config.source_path else {
+            return fallback;
+        };
+        let Ok(mut live) = self.live.lock() else {
+            return fallback;
+        };
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let stamp = (meta.modified().ok(), meta.len());
+                if live.stamp != Some(stamp) {
+                    live.stamp = Some(stamp);
+                    match MeshConfig::load_from_path(path) {
+                        Ok(fresh) => {
+                            live.caps = fresh
+                                .peers
+                                .keys()
+                                .map(|name| (name.clone(), fresh.max_concurrent_for_peer(name)))
+                                .collect();
+                            live.warned = false;
+                        }
+                        // Parse errors can quote the config, so they are not logged.
+                        Err(_) if !live.warned => {
+                            live.warned = true;
+                            warn!("Could not reload config for max_concurrent; keeping last value");
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(err) if !live.warned => {
+                live.warned = true;
+                warn!(kind = ?err.kind(), "Could not stat config for max_concurrent; keeping last value");
+            }
+            Err(_) => {}
+        }
+        live.caps.get(peer).copied().unwrap_or(fallback)
     }
 
     pub fn with_callback_env(mut self, env: HashMap<String, String>) -> Self {
@@ -287,44 +457,99 @@ impl MeshRouter {
         self.route_inner(req, Some(run)).await
     }
 
+    /// Claim a slot on `peer`.
+    ///
+    /// Without `deadline` (quick mode, `failover_when_busy`, or an exhausted
+    /// queue budget) this makes a single claim. With a deadline the agent job
+    /// waits in the peer's queue until it is admitted or the deadline passes.
+    /// When `wait_cooldown` is set it also waits out a cooldown that ends
+    /// before the deadline.
     async fn admit<'a>(
         &'a self,
         peer: &'a str,
         lease_secs: u64,
         run: Option<&mut AgentRun<'_>>,
+        deadline: Option<i64>,
+        wait_cooldown: bool,
     ) -> Result<Admission<'a>, MeshError> {
-        let capacity = self.config.max_concurrent_for_peer(peer);
-        let Some(run) = run.filter(|_| !self.config.failover_when_busy) else {
-            return Ok(self.board.claim_peer(peer, capacity, lease_secs, None)?);
+        let (Some(run), Some(deadline)) = (run, deadline) else {
+            let mut delay = POLL_MIN;
+            for _ in 0..3 {
+                match self
+                    .board
+                    .claim_peer(peer, self.capacity(peer), lease_secs, None)
+                {
+                    Err(err) if is_contention(&err) => {
+                        warn!(%peer, "State DB busy during claim; retrying");
+                        tokio::time::sleep(jittered(delay)).await;
+                        delay = (delay * 2).min(POLL_MAX);
+                    }
+                    result => return Ok(result?),
+                }
+            }
+            return Ok(self
+                .board
+                .claim_peer(peer, self.capacity(peer), lease_secs, None)?);
         };
-        let seconds = self.config.queue_timeout_secs;
-        let wait = self.board.peer_wait(peer, run.job_id, seconds);
-        let mut waiting = false;
+        let wait = self.board.peer_wait(peer, run.job_id, deadline);
+        let mut queued = false;
+        let mut delay = POLL_MIN;
+        let mut last_rank = None;
+        let mut cooldown_logged = None;
         loop {
             if run.cancelled() {
                 return Err(MeshError::Cancelled);
             }
-            match self
+            let claim = self
                 .board
-                .claim_peer(peer, capacity, lease_secs, Some(&wait))?
-            {
-                Admission::Busy => {
-                    if !waiting {
+                .claim_peer(peer, self.capacity(peer), lease_secs, Some(&wait));
+            match claim {
+                Err(err) if is_contention(&err) => {
+                    if chrono::Utc::now().timestamp_millis() >= deadline {
+                        run.log(peer, "queue_timeout");
+                        return Ok(Admission::TimedOut);
+                    }
+                    warn!(%peer, job_id = %run.job_id, "State DB busy during claim; retrying");
+                }
+                Err(err) => return Err(err.into()),
+                Ok(Admission::Busy(info)) => {
+                    if !queued {
                         (run.set_running)(false)?;
                         run.log(peer, "queued");
-                        waiting = true;
+                        queued = true;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if last_rank != Some(info.rank) {
+                        last_rank = Some(info.rank);
+                        delay = POLL_MIN;
+                    }
                 }
-                Admission::TimedOut => {
+                Ok(Admission::Cooldown(info))
+                    if wait_cooldown
+                        && info
+                            .until
+                            .is_some_and(|until| until.timestamp_millis() <= deadline) =>
+                {
+                    if !queued {
+                        (run.set_running)(false)?;
+                        queued = true;
+                    }
+                    if cooldown_logged != info.until {
+                        cooldown_logged = info.until;
+                        let until = info.until.map(|until| until.to_rfc3339());
+                        run.log(
+                            peer,
+                            &format!("cooldown_wait until={}", until.unwrap_or_default()),
+                        );
+                    }
+                }
+                Ok(Admission::TimedOut) => {
                     run.log(peer, "queue_timeout");
-                    return Err(MeshError::QueueTimeout {
-                        peer: peer.into(),
-                        seconds,
-                    });
+                    return Ok(Admission::TimedOut);
                 }
-                admission => return Ok(admission),
+                Ok(admission) => return Ok(admission),
             }
+            tokio::time::sleep(jittered(delay)).await;
+            delay = (delay * 3 / 2).min(POLL_MAX);
         }
     }
 
@@ -347,6 +572,16 @@ impl MeshRouter {
         let task_id = run
             .as_ref()
             .map_or_else(|| Uuid::new_v4().to_string(), |run| run.job_id.to_owned());
+        // One queue budget per job, shared by every candidate peer.
+        let queue_budget = Duration::from_secs(self.config.queue_timeout_secs);
+        let queues = run.is_some() && !self.config.failover_when_busy;
+        let mut queued_for = Duration::ZERO;
+        let eligible = |peer: &String| {
+            (req.caller.is_empty() || peer != &req.caller)
+                && !self.ancestors.contains(peer)
+                && !(mode == RequestMode::Agent && self.config.peers[peer].adapter == "dbus")
+        };
+        let last_eligible = candidates.iter().rposition(eligible);
 
         for (index, peer_name) in candidates.into_iter().enumerate() {
             if run.as_ref().is_some_and(AgentRun::cancelled) {
@@ -364,6 +599,7 @@ impl MeshRouter {
                     skipped_cooldown: false,
                     status: None,
                     detail: "Skipped caller/ancestor peer to prevent loop".to_string(),
+                    cooldown_until: None,
                 });
                 continue;
             }
@@ -378,25 +614,68 @@ impl MeshRouter {
                     skipped_cooldown: false,
                     status: None,
                     detail: "D-Bus peers support quick mode only".into(),
+                    cooldown_until: None,
                 });
                 continue;
             }
             let timeout_secs = self.config.timeout_for(peer_cfg, mode);
             let lease_secs = timeout_secs + 30;
-            let Admission::Granted(lease) =
-                self.admit(&peer_name, lease_secs, run.as_mut()).await?
-            else {
-                info!(peer = %peer_name, "Peer is busy or on cooldown; skipping");
-                if let Some(run) = &run {
-                    run.log(&peer_name, "skipped_busy_or_cooldown");
+            let remaining = queue_budget.saturating_sub(queued_for);
+            let deadline = (queues && !remaining.is_zero()).then(|| {
+                chrono::Utc::now().timestamp_millis()
+                    + i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX / 2)
+            });
+            let waited_from = Instant::now();
+            let admission = self
+                .admit(
+                    &peer_name,
+                    lease_secs,
+                    run.as_mut(),
+                    deadline,
+                    last_eligible == Some(index),
+                )
+                .await;
+            if deadline.is_some() {
+                queued_for += waited_from.elapsed();
+            }
+            let lease = match admission? {
+                Admission::Granted(lease) => lease,
+                Admission::TimedOut => {
+                    return Err(MeshError::QueueTimeout {
+                        peer: peer_name.clone(),
+                        seconds: queued_for.as_secs(),
+                    });
                 }
-                attempts.push(PeerAttempt {
-                    peer: peer_name,
-                    skipped_cooldown: true,
-                    status: None,
-                    detail: "Peer busy or on active cooldown".to_string(),
-                });
-                continue;
+                Admission::Busy(info) => {
+                    let detail = busy_detail(&info);
+                    info!(peer = %peer_name, %detail, "Skipping peer");
+                    if let Some(run) = &run {
+                        run.log(&peer_name, "skipped_busy_or_cooldown");
+                    }
+                    attempts.push(PeerAttempt {
+                        peer: peer_name.clone(),
+                        skipped_cooldown: true,
+                        status: None,
+                        detail,
+                        cooldown_until: None,
+                    });
+                    continue;
+                }
+                Admission::Cooldown(info) => {
+                    let detail = cooldown_detail(&info);
+                    info!(peer = %peer_name, %detail, "Skipping peer");
+                    if let Some(run) = &run {
+                        run.log(&peer_name, "skipped_busy_or_cooldown");
+                    }
+                    attempts.push(PeerAttempt {
+                        peer: peer_name.clone(),
+                        skipped_cooldown: true,
+                        status: None,
+                        detail,
+                        cooldown_until: info.until.map(|until| until.to_rfc3339()),
+                    });
+                    continue;
+                }
             };
 
             let mut env = peer_cfg.env.clone();
@@ -509,6 +788,7 @@ impl MeshRouter {
                             skipped_cooldown: false,
                             status: Some(AdapterErrorCode::Ok),
                             detail: "Succeeded".to_string(),
+                            cooldown_until: None,
                         });
                         return Ok(RouteResult {
                             task_id,
@@ -537,19 +817,12 @@ impl MeshRouter {
                             && peer_cfg.adapter != "dbus"
                             && retry < MAX_RETRIES;
                         if !retryable {
-                            let health = match adapter_resp.status {
-                                AdapterErrorCode::RateLimited | AdapterErrorCode::Timeout => {
-                                    PeerHealth::RateLimited
-                                }
-                                AdapterErrorCode::CliNotFound | AdapterErrorCode::AuthError => {
-                                    PeerHealth::Dead
-                                }
-                                _ => PeerHealth::Ready,
-                            };
-                            let cooldown_secs = adapter_resp
-                                .status
-                                .triggers_cooldown()
-                                .then(|| self.config.cooldown_for_peer(&peer_name));
+                            let (health, cooldown_secs) = self.failure_health(
+                                &peer_name,
+                                mode,
+                                adapter_resp.status,
+                                &err_msg,
+                            );
                             lease.finish(health, cooldown_secs, Some(&err_msg))?;
                         }
                         record("failed", Some(&err_msg))?;
@@ -558,6 +831,7 @@ impl MeshRouter {
                             skipped_cooldown: false,
                             status: Some(adapter_resp.status),
                             detail: err_msg,
+                            cooldown_until: None,
                         });
                         if retryable
                             && Self::retry_peer(&lease, lease_secs, retry, run.as_ref(), &peer_name)
@@ -580,6 +854,7 @@ impl MeshRouter {
                             skipped_cooldown: false,
                             status: Some(AdapterErrorCode::ExecError),
                             detail: err_msg,
+                            cooldown_until: None,
                         });
                     }
                 }
@@ -596,6 +871,35 @@ impl MeshRouter {
             target: req.target,
             attempts,
         })
+    }
+
+    /// Health and cooldown recorded after a final adapter failure.
+    ///
+    /// A slow agent run says nothing about quota, so an agent-mode timeout
+    /// keeps the peer ready. A rate limit honours a reset hint in the error.
+    fn failure_health(
+        &self,
+        peer: &str,
+        mode: RequestMode,
+        status: AdapterErrorCode,
+        error: &str,
+    ) -> (PeerHealth, Option<u64>) {
+        let configured = self.config.cooldown_for_peer(peer);
+        match status {
+            AdapterErrorCode::Timeout if mode == RequestMode::Agent => (PeerHealth::Ready, None),
+            AdapterErrorCode::RateLimited => (
+                PeerHealth::RateLimited,
+                Some(rate_limit_cooldown(configured, error)),
+            ),
+            AdapterErrorCode::Timeout => (PeerHealth::RateLimited, Some(configured)),
+            AdapterErrorCode::CliNotFound | AdapterErrorCode::AuthError => {
+                (PeerHealth::Dead, Some(configured))
+            }
+            status => (
+                PeerHealth::Ready,
+                status.triggers_cooldown().then_some(configured),
+            ),
+        }
     }
 
     async fn retry_peer(
@@ -790,5 +1094,114 @@ mod tests {
         let mut env = HashMap::new();
         env.insert("API_KEY".to_string(), "short".to_string());
         assert_eq!(redact_secrets("key=short", &env), "key=short");
+    }
+
+    #[test]
+    fn parse_reset_hint_reads_quota_reset_durations() {
+        assert_eq!(parse_reset_hint("Usage limit. Resets in 4m59s"), Some(299));
+        assert_eq!(parse_reset_hint("resets in 92h11m41s."), Some(331_901));
+        assert_eq!(
+            parse_reset_hint("Retry after 2d 3h"),
+            Some(2 * 86_400 + 3 * 3_600)
+        );
+        assert_eq!(parse_reset_hint("Retry-After: 30"), Some(30));
+        assert_eq!(parse_reset_hint("RESETS IN 45s"), Some(45));
+        assert_eq!(parse_reset_hint("wait 300ms then retry after 5ms"), None);
+        assert_eq!(parse_reset_hint("no hint"), None);
+        assert_eq!(parse_reset_hint("resets in soon"), None);
+    }
+
+    #[test]
+    fn rate_limit_cooldown_extends_to_hint_with_cap() {
+        assert_eq!(rate_limit_cooldown(180, "Resets in 4m59s"), 299);
+        assert_eq!(rate_limit_cooldown(600, "Resets in 4m59s"), 600);
+        assert_eq!(rate_limit_cooldown(180, "quota exhausted"), 180);
+        assert_eq!(
+            rate_limit_cooldown(180, "Resets in 400h"),
+            MAX_RESET_HINT_SECS
+        );
+    }
+
+    fn router_with_cooldown(cooldown_secs: u64) -> MeshRouter {
+        let config: MeshConfig = toml::from_str(&format!(
+            "adapter_runner = [\"true\"]\n[peers.peer]\nadapter = \"mock\"\ncooldown_secs = {cooldown_secs}\n"
+        ))
+        .unwrap();
+        MeshRouter::new(config, Blackboard::open_in_memory().unwrap(), ".")
+    }
+
+    #[test]
+    fn rate_limit_with_reset_hint_sets_cooldown_from_hint() {
+        let router = router_with_cooldown(180);
+        let error = "quota exhausted. Resets in 4m59s";
+        let (health, cooldown) = router.failure_health(
+            "peer",
+            RequestMode::Agent,
+            AdapterErrorCode::RateLimited,
+            error,
+        );
+        let Admission::Granted(lease) = router.board.claim_peer("peer", 1, 60, None).unwrap()
+        else {
+            panic!("expected lease")
+        };
+        lease.finish(health, cooldown, Some(error)).unwrap();
+        let state = router.board.list_peer_states().unwrap().remove(0);
+        let remaining = (state.cooldown_until.unwrap() - chrono::Utc::now()).num_seconds();
+        assert!((295..=299).contains(&remaining), "{remaining}");
+    }
+
+    #[test]
+    fn agent_timeout_keeps_peer_ready_but_quick_timeout_cools_down() {
+        let router = router_with_cooldown(60);
+        assert_eq!(
+            router.failure_health("peer", RequestMode::Agent, AdapterErrorCode::Timeout, "t"),
+            (PeerHealth::Ready, None)
+        );
+        assert_eq!(
+            router.failure_health("peer", RequestMode::Quick, AdapterErrorCode::Timeout, "t"),
+            (PeerHealth::RateLimited, Some(60))
+        );
+    }
+
+    #[test]
+    fn cooldown_detail_names_the_until_time_and_first_error_line() {
+        let until = chrono::Utc::now();
+        let detail = cooldown_detail(&CooldownInfo {
+            until: Some(until),
+            last_error: Some("quota exhausted\nmore".into()),
+        });
+        assert_eq!(
+            detail,
+            format!(
+                "Peer on cooldown until {}: quota exhausted",
+                until.to_rfc3339()
+            )
+        );
+    }
+
+    #[test]
+    fn live_capacity_follows_config_file_changes() {
+        let dir = std::env::temp_dir().join(format!("octo-live-cap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("octomesh.toml");
+        let write = |cap: &str| {
+            std::fs::write(
+                &path,
+                format!("adapter_runner = [\"true\"]\n[peers.peer]\nadapter = \"mock\"\n{cap}\n"),
+            )
+            .unwrap();
+        };
+        write("max_concurrent = 1");
+        let config = MeshConfig::load_from_path(&path).unwrap();
+        let router = MeshRouter::new(config, Blackboard::open_in_memory().unwrap(), ".");
+        assert_eq!(router.capacity("peer"), 1);
+        write("max_concurrent = 4");
+        assert_eq!(router.capacity("peer"), 4);
+        // A broken file keeps the last good value.
+        std::fs::write(&path, "not toml [").unwrap();
+        assert_eq!(router.capacity("peer"), 4);
+        write("max_concurrent = 2");
+        assert_eq!(router.capacity("peer"), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

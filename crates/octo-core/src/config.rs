@@ -59,7 +59,7 @@ fn default_cooldown_secs() -> u64 {
 }
 
 fn default_queue_timeout_secs() -> u64 {
-    300
+    1800
 }
 
 pub(crate) fn default_max_concurrent(peer: &str) -> u32 {
@@ -106,6 +106,11 @@ pub struct MeshConfig {
     pub roles: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub peers: HashMap<String, PeerConfig>,
+    /// File the config was loaded from. The router re-reads `max_concurrent`
+    /// from it while jobs wait for a slot; every other setting is fixed when
+    /// the job starts.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
 impl MeshConfig {
@@ -115,8 +120,9 @@ impl MeshConfig {
             path: path_ref.to_path_buf(),
             source,
         })?;
-        let cfg: MeshConfig = toml::from_str(&raw)?;
+        let mut cfg: MeshConfig = toml::from_str(&raw)?;
         cfg.validate()?;
+        cfg.source_path = Some(fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.into()));
         Ok(cfg)
     }
 
@@ -256,6 +262,7 @@ mod tests {
             failover_when_busy: false,
             roles,
             peers,
+            source_path: None,
         }
     }
 

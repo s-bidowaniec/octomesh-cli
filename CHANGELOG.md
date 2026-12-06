@@ -11,8 +11,25 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
 ### Changed
 
 - Adopt repo-standard v1.0.0rc18 and declare Rust 1.96 as the Cargo MSRV.
+- `Blackboard::is_peer_available` takes the peer capacity as an argument.
 
 ### Fixed
 
+- Admission reads `max_concurrent` live from the config file, so raising it
+  admits queued jobs without waiting for a slot to be released.
+- Queued jobs are admitted by queue rank instead of only at the queue head. A
+  worker with a stale lower capacity no longer blocks later jobs, and quick or
+  `failover_when_busy` claims use spare slots beyond the queue.
+- A queued job on the last candidate waits out a cooldown that ends within its
+  queue budget instead of failing at once. Longer cooldowns fail fast with the
+  cooldown end and the stored error in the attempt detail
+  (`PeerAttempt.cooldown_until`).
+- An agent-mode timeout no longer puts the whole peer on cooldown. A rate-limit
+  reset hint (`Resets in 4m59s`, `retry after 2h`) extends the cooldown, capped
+  at seven days.
+- `queue_timeout_secs` is one budget per job across all candidate peers, and
+  its default rises from 300 to 1800 seconds.
+- Queued workers back off from 100 ms to 1 s between claims and retry SQLite
+  busy or locked errors instead of failing the job.
 - Update bundled SQLite to address RUSTSEC-2026-0459 and replace the yanked
   `pin-project-lite` version in the lockfile.

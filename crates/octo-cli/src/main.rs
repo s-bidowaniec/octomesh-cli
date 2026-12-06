@@ -908,7 +908,7 @@ async fn handle_tool_call(
                 .unwrap_or_default()
                 .into_iter()
                 .map(|state| {
-                    let capacity = router.config().max_concurrent_for_peer(&state.peer_name);
+                    let capacity = router.capacity(&state.peer_name);
                     let mut peer = json!(state);
                     peer["max_concurrent"] = json!(capacity);
                     peer

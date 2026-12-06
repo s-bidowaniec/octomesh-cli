@@ -53,18 +53,37 @@ After a worker crash the lease expires at the attempt deadline plus
 
 Agent workers join a persistent FIFO queue on the first eligible peer
 in the order they reach that peer's queue.
-Admission and lease acquisition are atomic across processes. Quick requests
-try the next peer if capacity is reserved by running or queued work.
+Admission and lease acquisition are atomic across processes. A queued job
+is admitted when the occupied slots plus the live queue entries ahead of it
+are below the peer's `max_concurrent`. Quick requests and
+`failover_when_busy` claims take a slot only when the occupied slots plus
+all live queue entries are below that limit, so they never overtake queued
+jobs. Otherwise they try the next peer.
 Set `failover_when_busy = true` to let agent requests also try later peers
 immediately. Caller exclusions and active cooldowns still apply.
 
-`queue_timeout_secs` defaults to 300 and bounds each wait for a peer.
+`max_concurrent` is live: waiting workers re-read it from the config file
+when the file changes, so raising it admits queued jobs at once. All other
+settings are fixed when a job starts.
+
+`queue_timeout_secs` defaults to 1800. It is one budget per job, shared by
+every candidate peer in a role chain. A candidate reached after the budget
+is spent gets one immediate claim and is then skipped.
 Jobs start `queued`, become `running` on admission, and finish as
 `succeeded`, `failed`, `cancelled`, or `interrupted`. A later peer
 attempt may put a job back in `queued`. A queue timeout fails the job.
 Cancelling a queued job withdraws its queue entry without starting an
-attempt. Admission removes expired entries and skips queue heads whose
+attempt. Admission removes expired entries and skips queue entries whose
 worker lock has been released, preserving FIFO order for live jobs.
+
+A cooled-down peer is skipped when a later candidate exists. On the last
+candidate, an agent job waits out a cooldown that ends within its queue
+budget (event `cooldown_wait`); a longer cooldown, or an unhealthy peer
+without an expiry, fails the job at once. The attempt detail then names the
+cooldown end and the stored error. A rate-limit error that carries a reset
+hint such as `Resets in 4m59s` extends the cooldown to that time, capped at
+seven days. An agent-mode timeout does not start a cooldown; a quick-mode
+timeout still does.
 `octo status` and `mesh_status` show each peer's occupied slots,
 configured capacity, and current queue length.
 
@@ -127,7 +146,7 @@ Add these keys to the top-level section of the existing
 
 ```toml
 agent_timeout_secs = 5400
-queue_timeout_secs = 300
+queue_timeout_secs = 1800
 failover_when_busy = false
 deny_paths = ["/path/to/protected-worktree"]
 # Optional, when a systemd user manager is available
