@@ -77,6 +77,42 @@ deadline. Drain old workers and restart long-lived MCP servers before
 switching binaries so all processes sharing the DB use the same lease
 tables. Back up the DB before upgrading. Restore that backup for a rollback.
 
+Self-delegation does not change role routing on upgrade. Take a role that
+lists the caller's own peer first, with one slot that the caller's session
+already holds:
+
+```toml
+[roles]
+coder = ["claude", "codex"]
+```
+
+`octo ask coder --mode agent` from a Claude session still goes straight to
+`codex`, whether `allow_self_agent` is unset, `true`, or `false`. Unset and
+`false` skip the caller for roles. `true` moves it to the end of the role,
+so it serves the job only when `codex` is on cooldown, failed, or already
+in the caller chain. See the anti-loop rules below.
+
+One case changes for an empty caller. With `[peers.""]` configured,
+`--caller ""` now names that peer, so quick mode skips it in every role,
+whatever `allow_self_agent` says. A quick-mode role whose only member is
+`""` now fails with "All candidate peers … are unavailable" for
+`--caller ""`. Before the upgrade it ran the empty peer.
+
+Agent mode changes for the same caller, and the selected peer can change.
+Take `[peers.""]`, a peer `backup`, and a role that lists `""` before
+`backup`, such as `"" = ["", "backup"]` or `coder = ["", "backup"]`.
+Before the upgrade, `octo ask <role> --mode agent --caller ""` ran the
+empty peer. Now unset and `false` skip `[peers.""]` for that caller, so
+`backup` serves the job. `true` moves `""` to the end of the role, so it
+serves the job only when every other member is unavailable. A role whose
+only member is `""` is still refused at submit time with "no eligible agent
+peer in target", unless `allow_self_agent = true`.
+
+A role whose name matches a peer in the caller chain is no longer refused
+as an ancestor. The check applies to each peer the role resolves to, so an
+ancestor member is skipped and another eligible member serves the job. A
+direct peer target in the chain is still refused before any job exists.
+
 ## Routing and filesystem access
 
 - Agent mode skips D-Bus peers. HTTP 5xx responses (including 504 Gateway
@@ -92,9 +128,47 @@ tables. Back up the DB before upgrading. Restore that backup for a rollback.
   the inherited environment when launching the MCP server or CLI. The
   router propagates the config, state DB, current peer, ancestors, and
   depth even when the child agent uses a different working directory.
-  The last entry in `OCTOMESH_CALLER_CHAIN` overrides both CLI `--caller`
-  and MCP `caller` when the chain has entries.
+  The last entry in the effective caller chain (see below) overrides both
+  CLI `--caller` and MCP `caller` when the chain has entries.
   The vendor's native MCP settings and project trust still apply.
+- The router passes the caller chain twice. `OCTOMESH_CALLER_CHAIN_JSON`
+  holds `{"v":1,"chain":[...]}` and keeps every peer name exactly,
+  including commas, surrounding spaces and the empty name.
+  `OCTOMESH_CALLER_CHAIN` keeps the older comma-separated form for
+  existing sessions and scripts. A callback reads
+  the JSON value unless `OCTOMESH_CALLER_CHAIN` is set to something other
+  than its comma join, in which case the comma-separated value wins.
+  A JSON value that does not match
+  [`schemas/caller-chain.v1.schema.json`](../schemas/caller-chain.v1.schema.json)
+  (malformed, another `v`, or with unknown fields) is ignored, and the
+  comma-separated value is used. Golden vectors live in
+  `schemas/examples/caller-chain/v1/` and
+  `tests/contract/fixtures/caller-chain-decode.v1.json`.
+- Anti-loop rules: a peer in the caller chain is never invoked
+  again ("already in the delegation chain"), and the depth never exceeds
+  `max_depth`. Quick mode refuses a target with the caller's own name.
+  `allow_self_agent` controls agent mode:
+  - Unset (the default): a job may name the caller's own peer directly,
+    because it runs as a separate process. The child's chain then contains
+    that name, so a self-delegated job cannot delegate to itself again.
+    Role targets keep skipping the caller as before, so an upgrade does
+    not change which peer serves an agent-mode role (for the empty caller,
+    see "State DB upgrade" above).
+  - `true`: as unset, and a role may also fall back to the caller. The
+    caller moves to the end of the role, so every other eligible peer is
+    tried first. The caller serves the role only when the other peers are
+    on cooldown, failed, in the caller chain, or D-Bus peers. A healthy
+    but full peer earlier in the role still queues the job, unless
+    `failover_when_busy = true` lets it move on.
+  - `false`: agent mode refuses the caller's own peer as well, directly
+    and through roles.
+
+  An empty caller (`--caller ""`) is anonymous unless the config defines
+  `[peers.""]`. Then it names that peer, and the rules above apply to it
+  like to any other caller, when the job is submitted and when it runs.
+  A role is never the caller's identity, even a role named `""`: such a
+  role with another eligible member serves `--caller ""` through that
+  member. Quick mode always skips `[peers.""]` in a role for that caller.
 - `deny_paths` contains absolute paths. OctoMesh rejects a working
   directory inside a denied path, resolving symlinks before the check.
   It adds the same paths to the prompt as hard rules. Native agent

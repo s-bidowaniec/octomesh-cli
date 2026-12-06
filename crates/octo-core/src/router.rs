@@ -1,3 +1,5 @@
+//! Route requests to peers under the anti-loop and failover policy.
+
 use crate::config::MeshConfig;
 use crate::db::{Admission, Blackboard, DbError, PeerHealth, PeerLease, TaskHistoryRow};
 use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
@@ -5,14 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::time::timeout;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+mod subprocess;
 
 #[derive(Debug, Error)]
 pub enum MeshError {
@@ -21,6 +21,9 @@ pub enum MeshError {
 
     #[error("Anti-loop violation: peer '{caller}' cannot invoke itself")]
     SelfInvocation { caller: String },
+
+    #[error("Anti-loop violation: peer '{peer}' is already in the delegation chain")]
+    AncestorLoop { peer: String },
 
     #[error("Unknown peer or role target '{0}'")]
     UnknownTarget(String),
@@ -109,6 +112,10 @@ pub struct RouteResult {
     pub output: String,
     pub attempts: Vec<PeerAttempt>,
 }
+
+pub use crate::caller_chain::{
+    decode_caller_chain, encode_caller_chain_json, CALLER_CHAIN_ENV, CALLER_CHAIN_JSON_ENV,
+};
 
 pub struct MeshRouter {
     config: MeshConfig,
@@ -200,6 +207,52 @@ impl MeshRouter {
         &self.board
     }
 
+    /// The peer identity of `req.caller`, if it has one.
+    ///
+    /// An empty caller is anonymous unless the config defines `[peers.""]`, in
+    /// which case it names that peer like any other caller does.
+    fn caller_identity<'r>(&self, req: &'r RouteRequest) -> Option<&'r str> {
+        (!req.caller.is_empty() || self.config.peers.contains_key(&req.caller))
+            .then_some(req.caller.as_str())
+    }
+
+    /// Whether routing `req` to `peer` is a refused self-invocation.
+    ///
+    /// Quick mode runs in the caller's own session, so it always refuses a
+    /// same-named peer. A detached agent-mode job runs in a new process. It may
+    /// name the caller's peer directly unless `allow_self_agent = false`. A role
+    /// target reaches the caller only with `allow_self_agent = true`, and then
+    /// only as the last candidate (see [`Self::candidates`]). Recursion stays
+    /// bounded by the caller chain (`ancestors`) and `max_depth`.
+    fn is_self(&self, req: &RouteRequest, peer: &str) -> bool {
+        if self.caller_identity(req) != Some(peer) {
+            return false;
+        }
+        if req.effective_mode() != RequestMode::Agent {
+            return true;
+        }
+        let direct = peer == req.target && !self.config.roles.contains_key(&req.target);
+        if direct {
+            self.config.allow_self_agent == Some(false)
+        } else {
+            self.config.allow_self_agent != Some(true)
+        }
+    }
+
+    /// The `OCTOMESH_CALLER_CHAIN` a child spawned on `peer` for `req` inherits.
+    fn child_chain(&self, req: &RouteRequest, peer: &str) -> Vec<String> {
+        let mut chain = self.ancestors.clone();
+        if let Some(caller) = self.caller_identity(req) {
+            if !chain.iter().any(|c| c == caller) {
+                chain.push(caller.to_owned());
+            }
+        }
+        if !chain.iter().any(|c| c == peer) {
+            chain.push(peer.to_owned());
+        }
+        chain
+    }
+
     fn candidates(&self, req: &RouteRequest) -> Result<Vec<String>, MeshError> {
         let effective_depth = req.depth.max(self.min_depth);
         if effective_depth > self.config.max_depth {
@@ -209,27 +262,45 @@ impl MeshRouter {
             });
         }
 
-        if !req.caller.is_empty() && req.caller == req.target {
+        // A role name is not a peer identity. The empty caller never matched
+        // a role name on main, so a role named "" reaches candidate filtering,
+        // which skips `[peers.""]` and keeps any other eligible member.
+        let is_role = self.config.roles.contains_key(&req.target);
+        let empty_role = req.caller.is_empty() && is_role;
+        if !empty_role && self.is_self(req, &req.target) {
             return Err(MeshError::SelfInvocation {
                 caller: req.caller.clone(),
             });
         }
-        if self.ancestors.iter().any(|a| a == &req.target) {
-            return Err(MeshError::SelfInvocation {
-                caller: req.target.clone(),
+        // A role target is checked per resolved peer below and in `route_inner`,
+        // so an ancestor member is skipped and an eligible member still runs.
+        if !is_role && self.ancestors.iter().any(|a| a == &req.target) {
+            return Err(MeshError::AncestorLoop {
+                peer: req.target.clone(),
             });
         }
 
-        self.config
+        let mut candidates = self
+            .config
             .resolve_candidates(&req.target)
-            .ok_or_else(|| MeshError::UnknownTarget(req.target.clone()))
+            .ok_or_else(|| MeshError::UnknownTarget(req.target.clone()))?;
+        // When a role may fall back to the caller, try every other peer first.
+        if candidates.len() > 1
+            && self.caller_identity(req).is_some()
+            && !self.is_self(req, &req.caller)
+        {
+            let (others, own): (Vec<_>, Vec<_>) =
+                candidates.into_iter().partition(|peer| peer != &req.caller);
+            candidates = others.into_iter().chain(own).collect();
+        }
+        Ok(candidates)
     }
 
     pub fn validate_request(&self, req: &RouteRequest) -> Result<PathBuf, MeshError> {
         let candidates = self.candidates(req)?;
         if req.effective_mode() == RequestMode::Agent
             && !candidates.iter().any(|peer| {
-                peer != &req.caller
+                !self.is_self(req, peer)
                     && !self.ancestors.contains(peer)
                     && self.config.peers[peer].adapter != "dbus"
             })
@@ -353,9 +424,7 @@ impl MeshRouter {
                 return Err(MeshError::Cancelled);
             }
             // Also prevent self-delegation or ancestor loop when target was a role
-            if (!req.caller.is_empty() && peer_name == req.caller)
-                || self.ancestors.iter().any(|a| a == &peer_name)
-            {
+            if self.is_self(&req, &peer_name) || self.ancestors.iter().any(|a| a == &peer_name) {
                 if let Some(run) = &run {
                     run.log(&peer_name, "skipped_caller_or_ancestor");
                 }
@@ -407,14 +476,12 @@ impl MeshRouter {
                 "OCTOMESH_READONLY".to_string(),
                 u8::from(req.readonly).to_string(),
             );
-            let mut chain = self.ancestors.clone();
-            if !req.caller.is_empty() && !chain.iter().any(|c| c == &req.caller) {
-                chain.push(req.caller.clone());
-            }
-            if !chain.iter().any(|c| c == &peer_name) {
-                chain.push(peer_name.clone());
-            }
-            env.insert("OCTOMESH_CALLER_CHAIN".to_string(), chain.join(","));
+            let chain = self.child_chain(&req, &peer_name);
+            env.insert(CALLER_CHAIN_ENV.to_string(), chain.join(","));
+            env.insert(
+                CALLER_CHAIN_JSON_ENV.to_string(),
+                encode_caller_chain_json(&chain),
+            );
 
             let adapter_req = AdapterRequest {
                 peer: peer_name.clone(),
@@ -621,174 +688,7 @@ impl MeshRouter {
         }
         Ok(lease.renew(lease_secs)?)
     }
-
-    async fn invoke_adapter(
-        &self,
-        req: &AdapterRequest,
-        run: Option<&AgentRun<'_>>,
-        index: usize,
-    ) -> Result<AdapterResponse, MeshError> {
-        let scope = run
-            .zip(self.config.agent_memory_max.as_ref())
-            .map(|(run, memory)| (format!("octomesh-{}-{index}.scope", run.job_id), memory));
-        let scoped = scope.is_some();
-        let runner = &self.config.adapter_runner;
-        let mut cmd = if let Some((unit, memory)) = &scope {
-            let mut cmd = Command::new("systemd-run");
-            cmd.args([
-                "--user",
-                "--scope",
-                "--quiet",
-                "--collect",
-                "--unit",
-                unit,
-                "-p",
-            ])
-            .arg(format!("MemoryMax={memory}"))
-            .arg("--")
-            .args(runner);
-            cmd
-        } else {
-            let mut cmd = Command::new(&runner[0]);
-            cmd.args(&runner[1..]);
-            cmd
-        };
-        let runner_dir = self.config.adapter_runner_dir.as_deref().map_or_else(
-            || self.working_dir.clone(),
-            |dir| self.working_dir.join(dir),
-        );
-        cmd.current_dir(runner_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        let payload = serde_json::to_vec(req)
-            .map_err(|e| MeshError::Subprocess(format!("Failed to serialize request: {e}")))?;
-        let mut child = cmd
-            .envs(&req.env)
-            .spawn()
-            .map_err(|e| MeshError::Subprocess(format!("Failed to spawn adapter runner: {e}")))?;
-        #[cfg(unix)]
-        let group = ProcessGroup(child.id().expect("newly spawned child has a PID") as i32);
-
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let mut output = Vec::new();
-        let mut discard_stderr = tokio::io::sink();
-        let exchange = async {
-            let send = async move {
-                let result = stdin.write_all(&payload).await;
-                drop(stdin);
-                // A failed launch can close stdin before consuming the payload.
-                // Keep its exit status for diagnostics.
-                match result {
-                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                    result => result,
-                }
-            };
-            tokio::try_join!(
-                send,
-                stdout.read_to_end(&mut output),
-                tokio::io::copy(&mut stderr, &mut discard_stderr),
-            )?;
-            // Keep the leader unreaped while a descendant can still hold a
-            // pipe open, so a timeout can signal the original process group.
-            child.wait().await
-        };
-        let wait_for_cancel = async {
-            match run {
-                Some(run) => run.wait_for_cancel().await,
-                None => std::future::pending().await,
-            }
-        };
-        let grace_timeout = Duration::from_secs(req.timeout_secs.saturating_add(5));
-        let result = tokio::select! {
-            biased;
-            _ = wait_for_cancel => Err(MeshError::Cancelled),
-            result = timeout(grace_timeout, exchange) => match result {
-                Ok(result) => result.map_err(|e| MeshError::Subprocess(format!("Adapter I/O failed: {e}"))),
-                Err(_) => Err(MeshError::AdapterTimeout(req.timeout_secs)),
-            },
-        };
-
-        // A vendor can leave shell children behind even after producing a response.
-        #[cfg(unix)]
-        drop(group);
-        let _ = child.kill().await;
-        if let Some((unit, _)) = scope {
-            let mut stop = Command::new("systemctl");
-            stop.args(["--user", "stop", &unit])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            let _ = timeout(Duration::from_secs(8), stop.status()).await;
-        }
-
-        let status = result?;
-        let output = String::from_utf8_lossy(&output);
-        serde_json::from_str::<AdapterResponse>(output.trim()).map_err(|e| {
-            MeshError::Subprocess(format!(
-                "Invalid JSON from adapter (exit={:?}, parse error at line {}, column {}{})",
-                status.code(),
-                e.line(),
-                e.column(),
-                if scoped {
-                    "; check the user systemd scope"
-                } else {
-                    ""
-                },
-            ))
-        })
-    }
-}
-
-#[cfg(unix)]
-struct ProcessGroup(i32);
-
-#[cfg(unix)]
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        // The negative PID targets the process group created for this invocation.
-        unsafe { libc::kill(-self.0, libc::SIGKILL) };
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redacts_sensitive_env_values() {
-        let mut env = HashMap::new();
-        env.insert(
-            "MISTRAL_API_KEY".to_string(),
-            "sk-test-1234567890".to_string(),
-        );
-        env.insert(
-            "MATRIX_ACCESS_TOKEN".to_string(),
-            "syt_abcdefgh".to_string(),
-        );
-        env.insert("PLAIN_NOTE".to_string(), "hello-world".to_string());
-        let text = "auth failed for sk-test-1234567890 (token syt_abcdefgh) note=hello-world";
-        let out = redact_secrets(text, &env);
-        assert!(!out.contains("sk-test-1234567890"));
-        assert!(!out.contains("syt_abcdefgh"));
-        assert!(
-            out.contains("hello-world"),
-            "non-sensitive values stay visible"
-        );
-        assert!(out.contains("***"));
-    }
-
-    #[test]
-    fn ignores_short_values() {
-        let mut env = HashMap::new();
-        env.insert("API_KEY".to_string(), "short".to_string());
-        assert_eq!(redact_secrets("key=short", &env), "key=short");
-    }
-}
+mod tests;

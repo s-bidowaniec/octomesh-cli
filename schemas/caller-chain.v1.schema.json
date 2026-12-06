@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:octomesh:schema:caller-chain:1",
+  "title": "Caller chain v1 (value of OCTOMESH_CALLER_CHAIN_JSON)",
+  "description": "Lossless delegation chain that the router passes to every adapter child process. Each element is a peer name, oldest ancestor first, kept verbatim, including the empty name, commas and surrounding spaces. The payload is transient environment data, not a persisted document, so it carries the short version field `v` instead of `schema_version`. A reader that gets an invalid or unsupported payload ignores it and splits the legacy comma-separated OCTOMESH_CALLER_CHAIN value instead.",
+  "type": "object",
+  "required": ["v", "chain"],
+  "properties": {
+    "v": { "const": 1, "type": "integer", "description": "Payload major version." },
+    "chain": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Peer names, oldest ancestor first. Names are not trimmed or split."
+    }
+  },
+  "additionalProperties": false
+}

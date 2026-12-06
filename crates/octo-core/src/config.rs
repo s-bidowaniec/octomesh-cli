@@ -102,6 +102,16 @@ pub struct MeshConfig {
     pub queue_timeout_secs: u64,
     #[serde(default)]
     pub failover_when_busy: bool,
+    /// Self-delegation policy for agent-mode jobs. Quick mode always refuses it,
+    /// and the caller chain and `max_depth` still bound recursion.
+    ///
+    /// * unset (default): a job may name the caller's own peer directly; role
+    ///   targets keep skipping the caller, as before this key existed.
+    /// * `true`: as unset, and a role target may also fall back to the caller,
+    ///   but only after every other eligible peer in the role.
+    /// * `false`: the caller is never a target, directly or through a role.
+    #[serde(default)]
+    pub allow_self_agent: Option<bool>,
     #[serde(default)]
     pub roles: HashMap<String, Vec<String>>,
     #[serde(default)]
@@ -254,6 +264,7 @@ mod tests {
             agent_memory_max: None,
             queue_timeout_secs: 300,
             failover_when_busy: false,
+            allow_self_agent: None,
             roles,
             peers,
         }
