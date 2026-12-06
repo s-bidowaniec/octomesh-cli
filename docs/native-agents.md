@@ -98,6 +98,21 @@ whatever `allow_self_agent` says. A quick-mode role whose only member is
 `""` now fails with "All candidate peers … are unavailable" for
 `--caller ""`. Before the upgrade it ran the empty peer.
 
+Agent mode changes for the same caller, and the selected peer can change.
+Take `[peers.""]`, a peer `backup`, and a role that lists `""` before
+`backup`, such as `"" = ["", "backup"]` or `coder = ["", "backup"]`.
+Before the upgrade, `octo ask <role> --mode agent --caller ""` ran the
+empty peer. Now unset and `false` skip `[peers.""]` for that caller, so
+`backup` serves the job. `true` moves `""` to the end of the role, so it
+serves the job only when every other member is unavailable. A role whose
+only member is `""` is still refused at submit time with "no eligible agent
+peer in target", unless `allow_self_agent = true`.
+
+A role whose name matches a peer in the caller chain is no longer refused
+as an ancestor. The check applies to each peer the role resolves to, so an
+ancestor member is skipped and another eligible member serves the job. A
+direct peer target in the chain is still refused before any job exists.
+
 ## Routing and filesystem access
 
 - Agent mode skips D-Bus peers. HTTP 5xx responses (including 504 Gateway
@@ -123,6 +138,12 @@ whatever `allow_self_agent` says. A quick-mode role whose only member is
   existing sessions and scripts. A callback reads
   the JSON value unless `OCTOMESH_CALLER_CHAIN` is set to something other
   than its comma join, in which case the comma-separated value wins.
+  A JSON value that does not match
+  [`schemas/caller-chain.v1.schema.json`](../schemas/caller-chain.v1.schema.json)
+  (malformed, another `v`, or with unknown fields) is ignored, and the
+  comma-separated value is used. Golden vectors live in
+  `schemas/examples/caller-chain/v1/` and
+  `tests/contract/fixtures/caller-chain-decode.v1.json`.
 - Anti-loop rules: a peer in the caller chain is never invoked
   again ("already in the delegation chain"), and the depth never exceeds
   `max_depth`. Quick mode refuses a target with the caller's own name.

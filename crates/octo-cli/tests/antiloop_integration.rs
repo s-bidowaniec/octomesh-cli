@@ -254,6 +254,82 @@ fn role_job_on_the_empty_peer_name_keeps_its_recursion_guard() {
     assert_eq!(mesh.job_count(), 1, "the refused nested call created a job");
 }
 
+/// A role named "" is a role, not the ancestor `[peers.""]`. A child running on
+/// that peer inherits the chain `["human", ""]` and can still reach the role's
+/// eligible member, while a direct call to an ancestor peer stays refused
+/// before any job exists.
+#[test]
+fn nested_call_to_an_empty_named_role_uses_its_eligible_peer() {
+    let mesh = TestMesh::with_caller("", "").with_role("", &["backup"]);
+    let id = submitted_job(
+        mesh.command()
+            .env("OCTOMESH_DEFAULT_CALLER", "human")
+            .args(["ask", "solo", "recurse", "--mode", "agent", "--working-dir"])
+            .arg(&mesh.work)
+            .output()
+            .unwrap(),
+    );
+    let (routed, output) = succeeded(&mesh, &id);
+    assert_eq!(routed["resolved_peer"], "", "{routed}");
+    assert_eq!(
+        output["caller_chain_json"],
+        serde_json::json!(["human", ""])
+    );
+    let nested = &output["nested"];
+    assert_eq!(nested["code"], 0, "{nested}");
+    let nested: Value = serde_json::from_str(nested["stdout"].as_str().unwrap()).unwrap();
+    let (routed, output) = succeeded(&mesh, nested["job_id"].as_str().unwrap());
+    assert_eq!(routed["target"], "", "{routed}");
+    assert_eq!(routed["resolved_peer"], "backup", "{routed}");
+    assert_eq!(
+        output["caller_chain_json"],
+        serde_json::json!(["human", "", "backup"])
+    );
+    assert_eq!(mesh.job_count(), 2);
+
+    // The same inherited chain still refuses a direct call to an ancestor peer
+    // at submit time.
+    let refused = mesh
+        .command()
+        .env("OCTOMESH_CALLER_CHAIN", "human,backup")
+        .env(
+            "OCTOMESH_CALLER_CHAIN_JSON",
+            r#"{"v":1,"chain":["human","backup"]}"#,
+        )
+        .args(["ask", "backup", "check", "--mode", "agent", "--working-dir"])
+        .arg(&mesh.work)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("peer 'backup' is already in the delegation chain"),
+        "{stderr}"
+    );
+    assert!(refused.stdout.is_empty());
+    assert_eq!(mesh.job_count(), 2, "the refused call created a job");
+
+    // A role whose every member is an ancestor is refused before any job too.
+    let refused = mesh
+        .command()
+        .env("OCTOMESH_CALLER_CHAIN", "human,backup")
+        .env(
+            "OCTOMESH_CALLER_CHAIN_JSON",
+            r#"{"v":1,"chain":["human","backup"]}"#,
+        )
+        .args(["ask", "", "check", "--mode", "agent", "--working-dir"])
+        .arg(&mesh.work)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("no eligible agent peer in target"),
+        "{stderr}"
+    );
+    assert_eq!(mesh.job_count(), 2, "the refused role call created a job");
+}
+
 /// `--caller ""` names `[peers.""]`. A role that resolves only to that peer is
 /// refused before any job exists, unless self-delegation is opted in.
 #[test]

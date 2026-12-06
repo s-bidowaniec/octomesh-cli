@@ -29,9 +29,18 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   member is `""` now fails with all candidates unavailable instead of
   running the empty peer. A role named `""` with another eligible member
   still serves `--caller ""` in every mode.
+  Agent-mode roles also skip `[peers.""]` for `--caller ""` when
+  `allow_self_agent` is unset or `false`, and `true` moves it to the end of
+  the role. This can change the selected peer: a role such as
+  `["", "backup"]` ran the empty peer before and now runs `backup`.
+  A role target is no longer refused because its name matches a peer in the
+  caller chain. Its members are checked individually, so an eligible member
+  still serves it. A direct peer in the chain is still refused at once.
 - Child processes also receive `OCTOMESH_CALLER_CHAIN_JSON`, a lossless form
-  of the caller chain. Peer names containing commas or surrounding spaces,
-  and the empty peer name, no longer lose their recursion guard in nested
-  callbacks.
+  of the caller chain specified by `schemas/caller-chain.v1.schema.json`,
+  with golden vectors under `schemas/examples/caller-chain/v1/`. Peer names
+  containing commas or surrounding spaces, and the empty peer name, no
+  longer lose their recursion guard in nested callbacks. A value that does
+  not match the schema falls back to `OCTOMESH_CALLER_CHAIN`.
 - Update bundled SQLite to address RUSTSEC-2026-0459 and replace the yanked
   `pin-project-lite` version in the lockfile.

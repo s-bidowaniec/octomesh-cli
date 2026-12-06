@@ -1,0 +1,68 @@
+[
+  {
+    "name": "lossless value alone keeps the empty name",
+    "json": "{\"v\":1,\"chain\":[\"human\",\"\"]}",
+    "legacy": null,
+    "chain": ["human", ""]
+  },
+  {
+    "name": "lossless value wins over its own comma join",
+    "json": "{\"v\":1,\"chain\":[\"human\",\"\"]}",
+    "legacy": "human,",
+    "chain": ["human", ""]
+  },
+  {
+    "name": "only the empty name with an empty legacy join",
+    "json": "{\"v\":1,\"chain\":[\"\"]}",
+    "legacy": "",
+    "chain": [""]
+  },
+  {
+    "name": "commas and surrounding spaces survive",
+    "json": "{\"v\":1,\"chain\":[\"primary,worker\",\" primary \"]}",
+    "legacy": "primary,worker, primary ",
+    "chain": ["primary,worker", " primary "]
+  },
+  {
+    "name": "legacy value alone is split, trimmed and drops empty names",
+    "json": null,
+    "legacy": "primary,worker, primary ,",
+    "chain": ["primary", "worker", "primary"]
+  },
+  {
+    "name": "a legacy override that disagrees with the JSON value wins",
+    "json": "{\"v\":1,\"chain\":[\"primary,worker\"]}",
+    "legacy": "human",
+    "chain": ["human"]
+  },
+  {
+    "name": "unsupported version falls back to the legacy value",
+    "json": "{\"v\":2,\"chain\":[\"x\"]}",
+    "legacy": "a, b",
+    "chain": ["a", "b"]
+  },
+  {
+    "name": "unknown field falls back to the legacy value",
+    "json": "{\"v\":1,\"chain\":[\"x\"],\"extra\":true}",
+    "legacy": "a",
+    "chain": ["a"]
+  },
+  {
+    "name": "malformed JSON without a legacy value is an empty chain",
+    "json": "nope",
+    "legacy": null,
+    "chain": []
+  },
+  {
+    "name": "malformed JSON falls back to the legacy value",
+    "json": "{\"v\":1,\"chain\":[",
+    "legacy": "human",
+    "chain": ["human"]
+  },
+  {
+    "name": "both values absent",
+    "json": null,
+    "legacy": null,
+    "chain": []
+  }
+]

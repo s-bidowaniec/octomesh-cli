@@ -1,3 +1,4 @@
+pub mod caller_chain;
 pub mod config;
 pub mod db;
 pub mod protocol;
