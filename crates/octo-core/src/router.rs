@@ -707,9 +707,10 @@ impl MeshRouter {
 
     /// Claim a slot on `peer`.
     ///
-    /// Without `deadline` (quick mode, `failover_when_busy`, or an exhausted
-    /// queue budget) this makes a single claim. With a deadline the agent job
-    /// waits in the peer's queue until it is admitted or the deadline passes.
+    /// Without `deadline` (quick mode or `failover_when_busy`) this makes a
+    /// single claim; an exhausted queue budget never gets here. With a
+    /// deadline the agent job waits in the peer's queue until it is admitted
+    /// or the deadline passes.
     /// When `wait_cooldown` is set it also waits out a cooldown that ends
     /// before the deadline, including a cooldown of the request's `model`
     /// override.
@@ -911,7 +912,19 @@ impl MeshRouter {
                 .as_deref()
                 .filter(|model| peer_cfg.model.as_deref() != Some(*model));
             let remaining = queue_budget.saturating_sub(queued_for);
-            let deadline = (queues && !remaining.is_zero()).then(|| {
+            if queues && remaining.is_zero() {
+                // Worker startup or earlier candidates used the whole budget.
+                // An immediate claim would get a fresh lock budget and could
+                // grant a slot after the request's queue timeout.
+                if let Some(run) = &run {
+                    run.log(&peer_name, "queue_timeout");
+                }
+                return Err(MeshError::QueueTimeout {
+                    peer: peer_name.clone(),
+                    seconds: queued_for.as_secs(),
+                });
+            }
+            let deadline = queues.then(|| {
                 chrono::Utc::now().timestamp_millis()
                     + i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX / 2)
             });
@@ -2246,6 +2259,44 @@ mod tests {
         // and not the configured default.
         assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(1900), "{elapsed:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn exhausted_budget_times_out_instead_of_claiming_an_idle_peer() {
+        // Regression: a zero remaining budget fell through to the immediate
+        // claim, which has its own lock budget and granted a late slot.
+        let (router, dir) = file_router();
+        std::fs::write(dir.join("events.jsonl"), b"").unwrap();
+        let job_id = Uuid::new_v4().to_string();
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let mut set_running = |running: bool| {
+            if running {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok::<(), MeshError>(())
+        };
+        // Startup already used more than the whole one-second budget.
+        let run = AgentRun {
+            job_id: &job_id,
+            directory: &dir,
+            set_running: &mut set_running,
+            queue_started: Instant::now().checked_sub(Duration::from_secs(2)),
+        };
+        let result = router.route_agent(agent_request(&dir, Some(1)), run).await;
+        assert!(
+            matches!(result, Err(MeshError::QueueTimeout { .. })),
+            "{result:?}"
+        );
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+        let leases: i64 = router
+            .board
+            .test_conn()
+            .query_row("SELECT count(*) FROM peer_leases", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(leases, 0);
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(events.contains("queue_timeout"), "{events}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

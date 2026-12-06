@@ -917,7 +917,8 @@ impl Blackboard {
             params![peer, millis],
         )?;
         // Join the queue before the cooldown check so that a job waiting out a
-        // short cooldown keeps its place. A leftover entry for another peer
+        // short peer cooldown keeps its place (a model-only cooldown withdraws
+        // the entry again, see below). A leftover entry for another peer
         // (a withdrawal that failed during failover) is moved here with a
         // fresh ticket, so it neither keeps its old place nor holds the old
         // peer's capacity. A poll on the same peer keeps its ticket.
@@ -956,6 +957,13 @@ impl Blackboard {
             .transpose()?
             .flatten()
         {
+            // Only this request is blocked, not the peer. Its ticket would
+            // count ahead of every later request and starve runnable jobs on
+            // an idle peer, so it leaves the queue and rejoins with a fresh
+            // ticket once its model is eligible again.
+            if let Some(wait) = wait {
+                tx.execute("DELETE FROM peer_queue WHERE job_id = ?1", [wait.job_id])?;
+            }
             tx.commit()?;
             return Ok(Some(Admission::Cooldown(CooldownInfo {
                 until: DateTime::from_timestamp_millis(until),
@@ -2597,6 +2605,102 @@ pub(crate) mod tests {
             board
                 .claim_peer_model("peer", 1, "model-b", Some(&other))
                 .unwrap(),
+            Admission::Granted(_)
+        ));
+    }
+
+    fn queue_rows(board: &Blackboard) -> Vec<String> {
+        let conn = board.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT job_id FROM peer_queue ORDER BY ticket")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn job_waiting_out_a_model_cooldown_does_not_hold_back_runnable_jobs() {
+        // Regression: the waiting job's ticket counted ahead of every later
+        // request, so a single-slot idle peer refused healthy jobs.
+        let board = Blackboard::open_in_memory().unwrap();
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected lease")
+        };
+        lease.finish_model_cooldown("model-a", 60).unwrap();
+
+        // Still waiting (its guard is alive) while its model cools down.
+        let cooling = board.peer_wait("peer", "cooling", far_deadline());
+        assert!(matches!(
+            board
+                .claim_peer_model("peer", 1, "model-a", Some(&cooling))
+                .unwrap(),
+            Admission::Cooldown(CooldownInfo {
+                model_only: true,
+                ..
+            })
+        ));
+        assert!(queue_rows(&board).is_empty(), "{:?}", queue_rows(&board));
+        assert!(board.is_peer_available("peer", 1).unwrap());
+        assert_eq!(board.list_peer_states().unwrap()[0].queue_length, 0);
+
+        // A queued job for the default model and an immediate claim both run.
+        let plain = board.peer_wait("peer", "plain", far_deadline());
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, Some(&plain)).unwrap()
+        else {
+            panic!("expected the queued default-model job to run")
+        };
+        drop(lease);
+        drop(plain);
+        let Admission::Granted(lease) = board.claim_peer("peer", 1, 60, None).unwrap() else {
+            panic!("expected the immediate claim to run")
+        };
+        drop(lease);
+
+        // Once the model is eligible again the waiting job rejoins and runs.
+        board
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE override_cooldowns SET cooldown_until = 0", [])
+            .unwrap();
+        assert!(matches!(
+            board
+                .claim_peer_model("peer", 1, "model-a", Some(&cooling))
+                .unwrap(),
+            Admission::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn job_waiting_out_a_peer_cooldown_keeps_its_place() {
+        // The peer-wide cooldown keeps FIFO: the earlier waiter stays ahead.
+        let board = Blackboard::open_in_memory().unwrap();
+        board
+            .set_peer_health("peer", PeerHealth::RateLimited, Some(60), None)
+            .unwrap();
+        let first = board.peer_wait("peer", "first", far_deadline());
+        let second = board.peer_wait("peer", "second", far_deadline());
+        for wait in [&first, &second] {
+            assert!(matches!(
+                board.claim_peer("peer", 1, 60, Some(wait)).unwrap(),
+                Admission::Cooldown(CooldownInfo {
+                    model_only: false,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(queue_rows(&board), ["first", "second"]);
+        board.reset_peer_health(Some("peer")).unwrap();
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&second)).unwrap(),
+            Admission::Busy(BusyInfo { rank: 1, .. })
+        ));
+        assert!(matches!(
+            board.claim_peer("peer", 1, 60, Some(&first)).unwrap(),
             Admission::Granted(_)
         ));
     }

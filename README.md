@@ -182,7 +182,10 @@ the same transaction that grants the peer slot, so a request queued behind the
 failing job does not start with the cooled-down model. As with a peer
 cooldown, an agent job waits out a model cooldown that ends within its queue
 budget (event `cooldown_wait`); a longer one fails the job at once and the
-attempt detail names the end time. The database stores a
+attempt detail names the end time. Unlike a peer cooldown, a job waiting for
+its model leaves the peer's queue, so other requests run on the peer
+meanwhile; when the model is eligible again the job rejoins at the back of the
+queue. The database stores a
 SHA-256 digest of the model name, not the name, and drops expired entries.
 Adapter error text that echoes a submitted model name is stored and returned
 with the name masked as `***` in task history, peer health and job results.

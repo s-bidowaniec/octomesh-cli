@@ -79,6 +79,10 @@ timeout_secs = 30
 adapter = "mock"
 timeout_secs = 30
 cooldown_secs = 2
+[peers.steady]
+adapter = "mock"
+timeout_secs = 30
+cooldown_secs = 5
 [peers.pinned]
 adapter = "claude"
 args = ["--model", "configured"]
@@ -514,6 +518,39 @@ fn short_model_cooldown_is_waited_out_within_the_request_budget() {
     );
     assert_eq!(output_of(&mesh.result(&id)), "model=once-limited");
     assert!(waited_for_cooldown(&mesh, &id), "{:?}", mesh.events(&id));
+}
+
+#[test]
+fn job_waiting_out_a_model_cooldown_does_not_block_the_idle_peer() {
+    // Regression: the waiting job's queue ticket counted ahead of later
+    // requests, so a default-model job on the idle single-slot peer timed out.
+    let mesh = Mesh::new("queue_timeout_secs = 600");
+    let first = mesh.submit("steady", "first", &["--model", "once-limited"]);
+    assert!(error_of(&mesh.result(&first)).contains("model quota reached"));
+    let cooldown_set = Instant::now();
+
+    let cooling = mesh.submit(
+        "steady",
+        "second",
+        &["--model", "once-limited", "--queue-timeout", "15"],
+    );
+    eventually(|| waited_for_cooldown(&mesh, &cooling).then_some(()));
+
+    let plain = mesh.submit("steady", "plain", &["--queue-timeout", "1"]);
+    assert_eq!(output_of(&mesh.result(&plain)), "model=None");
+    // It ran before the 5 s model cooldown ended, while the other job waited.
+    assert!(
+        cooldown_set.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        cooldown_set.elapsed()
+    );
+    assert!(
+        !mesh.invocations().contains("second "),
+        "{}",
+        mesh.invocations()
+    );
+    // The waiting job runs once its model is eligible again.
+    assert_eq!(output_of(&mesh.result(&cooling)), "model=once-limited");
 }
 
 #[test]
