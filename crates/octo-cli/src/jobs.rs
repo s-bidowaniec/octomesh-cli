@@ -1,10 +1,10 @@
 #[cfg(unix)]
-use crate::mesh_router;
+use crate::mesh_router_with;
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use octo_core::db::WORKER_LOCK_FILE;
 #[cfg(unix)]
-use octo_core::{AgentRun, MeshError};
+use octo_core::{db::DbError, AgentRun, MeshConfig, MeshError};
 use octo_core::{MeshRouter, RouteRequest, RouteResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 #[cfg(unix)]
@@ -20,6 +20,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 #[cfg(unix)]
 use tokio::process::Command;
 use uuid::Uuid;
@@ -350,6 +352,8 @@ pub(crate) async fn run(_directory: &Path) -> Result<()> {
 
 #[cfg(unix)]
 async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult> {
+    // The queue budget covers worker startup, including SQLite lock waits.
+    let queue_started = Instant::now();
     let path = directory.join("request.json");
     let pending = read_json::<PendingJob>(&path);
     fs::remove_file(path)?;
@@ -358,8 +362,30 @@ async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult
     }
     let pending = pending?;
     // Config parse errors can contain snippets of the user's config.
-    let router = mesh_router(&pending.config, &pending.db, &pending.cwd)
-        .map_err(|_| anyhow::anyhow!("Could not load worker configuration or blackboard"))?;
+    let load_error = || anyhow::anyhow!("Could not load worker configuration or blackboard");
+    let config = MeshConfig::load_from_path(&pending.config).map_err(|_| load_error())?;
+    let budget_secs = pending.request.queue_timeout(&config);
+    // Each startup lock wait is a short slice of what this absolute deadline
+    // leaves, and a busy step is retried until it passes or the job is
+    // cancelled, so a busy error means the deadline passed.
+    let deadline = queue_started.checked_add(Duration::from_secs(budget_secs));
+    let cancelled = || directory.join("cancel").exists();
+    let bound = deadline.map(|deadline| octo_core::StartupBound {
+        deadline,
+        cancelled: &cancelled,
+    });
+    let router = mesh_router_with(config, &pending.config, &pending.db, &pending.cwd, bound)
+        .map_err(|err| match err.downcast_ref::<DbError>() {
+            Some(DbError::Cancelled) => MeshError::Cancelled.into(),
+            Some(db) if db.is_busy() && deadline.is_some_and(|d| Instant::now() >= d) => {
+                MeshError::QueueTimeout {
+                    peer: pending.request.target.clone(),
+                    seconds: budget_secs,
+                }
+                .into()
+            }
+            _ => load_error(),
+        })?;
     let job_id = status.job_id.clone();
     let mut set_running = |running| {
         let state = if running {
@@ -381,6 +407,7 @@ async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult
                 job_id: &job_id,
                 directory,
                 set_running: &mut set_running,
+                queue_started: Some(queue_started),
             },
         )
         .await?)
@@ -405,6 +432,8 @@ mod tests {
                 readonly: false,
                 mode: RequestMode::Agent,
                 working_dir: Some(root.to_owned()),
+                model: None,
+                queue_timeout_secs: None,
             },
         }
     }

@@ -5,7 +5,8 @@ pub mod router;
 
 pub use config::{MeshConfig, PeerConfig};
 pub use db::{
-    Blackboard, HandoffRecord, InboxPage, MessageRow, PeerHealth, PeerStateRow, TaskHistoryRow,
+    Blackboard, HandoffRecord, InboxPage, MessageRow, PeerHealth, PeerStateRow, StartupBound,
+    TaskHistoryRow,
 };
 pub use protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
 pub use router::{AgentRun, MeshError, MeshRouter, RouteRequest, RouteResult};

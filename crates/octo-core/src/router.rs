@@ -1,7 +1,7 @@
 use crate::config::MeshConfig;
 use crate::db::{
     Admission, Blackboard, BusyInfo, CapacitySource, CooldownInfo, DbError, PeerHealth, PeerLease,
-    TaskHistoryRow,
+    SlotRequest, TaskHistoryRow,
 };
 use crate::protocol::{AdapterErrorCode, AdapterRequest, AdapterResponse, RequestMode};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,12 @@ pub enum MeshError {
     #[error("Invalid agent request: {0}")]
     InvalidRequest(String),
 
+    /// Rejected per-request option (`model` or `queue_timeout_secs`). Kept
+    /// apart from [`MeshError::InvalidRequest`] so only these rejections use
+    /// the `invalid_request` CLI exit code and MCP prefix.
+    #[error("Invalid request option: {0}")]
+    InvalidOption(String),
+
     #[error("Agent job cancelled")]
     Cancelled,
 
@@ -70,6 +76,16 @@ fn redact_secrets(text: &str, env: &HashMap<String, String>) -> String {
     values
         .into_iter()
         .fold(text.to_owned(), |out, value| out.replace(value, "***"))
+}
+
+/// Mask a submitted model override in adapter diagnostics. A credential
+/// pasted as a model name is a valid model name, and vendor errors can echo
+/// it back, so it must not reach task history, peer health or job results.
+fn redact_model(text: String, model: Option<&str>) -> String {
+    match model {
+        Some(model) if !model.is_empty() => text.replace(model, "***"),
+        _ => text,
+    }
 }
 
 /// Longest cooldown taken from a reset hint in a rate-limit message.
@@ -152,9 +168,19 @@ fn busy_detail(info: &BusyInfo) -> String {
 /// another job and may hold that job's paths, prompt text or credentials.
 fn cooldown_detail(info: &CooldownInfo) -> String {
     let health = info.health.as_str();
+    let subject = if info.model_only {
+        "Model override"
+    } else {
+        "Peer"
+    };
     info.until.map_or_else(
-        || format!("Peer unavailable until reset ({health})"),
-        |until| format!("Peer on cooldown until {} ({health})", until.to_rfc3339()),
+        || format!("{subject} unavailable until reset ({health})"),
+        |until| {
+            format!(
+                "{subject} on cooldown until {} ({health})",
+                until.to_rfc3339()
+            )
+        },
     )
 }
 
@@ -223,6 +249,37 @@ pub struct RouteRequest {
     pub mode: RequestMode,
     #[serde(default)]
     pub working_dir: Option<PathBuf>,
+    /// Model for this request only; overrides the peer's configured model.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Queue wait for this request only; overrides `queue_timeout_secs`.
+    #[serde(default)]
+    pub queue_timeout_secs: Option<u64>,
+}
+
+/// Upper bound for a per-request queue timeout (one day).
+pub const MAX_REQUEST_QUEUE_TIMEOUT_SECS: u64 = 86_400;
+
+/// Adapters whose vendor CLI accepts a model selection.
+const MODEL_ADAPTERS: [&str; 5] = ["claude", "codex", "agy", "vibe", "mock"];
+
+/// True when configured native args already select a model, so an override
+/// would put a second model flag on the vendor command line.
+fn args_select_model(adapter: &str, args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--model"
+            || arg.starts_with("--model=")
+            || (adapter == "codex" && arg.starts_with("-m") && !arg.starts_with("--"))
+    })
+}
+
+/// A model name becomes one argv element of the vendor CLI, so it must not
+/// start with '-' and may only use a conservative character set.
+fn valid_model_name(model: &str) -> bool {
+    let mut chars = model.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && model.len() <= 128
+        && chars.all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
 }
 
 impl RouteRequest {
@@ -232,6 +289,12 @@ impl RouteRequest {
         } else {
             self.mode
         }
+    }
+
+    /// The queue budget for this job: the validated per-request value, or
+    /// the configured `queue_timeout_secs` unchanged.
+    pub fn queue_timeout(&self, config: &MeshConfig) -> u64 {
+        self.queue_timeout_secs.unwrap_or(config.queue_timeout_secs)
     }
 }
 
@@ -361,6 +424,10 @@ pub struct AgentRun<'a> {
     pub job_id: &'a str,
     pub directory: &'a Path,
     pub set_running: &'a mut (dyn FnMut(bool) -> Result<(), MeshError> + Send + Sync),
+    /// Monotonic start of the job's queue budget, set by the worker before it
+    /// opens the database. Worker startup is charged to the budget once, and
+    /// every candidate peer shares what is left.
+    pub queue_started: Option<Instant>,
 }
 
 impl AgentRun<'_> {
@@ -375,15 +442,23 @@ impl AgentRun<'_> {
     }
 
     fn log(&self, peer: &str, event: &str) {
+        self.log_entry(peer, event, None);
+    }
+
+    /// Callers pass router-generated event text only, so neither the job log
+    /// nor a write-failure diagnostic can carry request data such as a model
+    /// name; a model override is recorded only as a flag.
+    fn log_entry(&self, peer: &str, event: &str, model_override: Option<bool>) {
         let result = (|| -> std::io::Result<()> {
             let mut log = std::fs::OpenOptions::new()
                 .append(true)
                 .open(self.directory.join("events.jsonl"))?;
-            writeln!(
-                log,
-                "{}",
-                serde_json::json!({"time": chrono::Utc::now(), "peer": peer, "event": event})
-            )
+            let mut entry =
+                serde_json::json!({"time": chrono::Utc::now(), "peer": peer, "event": event});
+            if let Some(selected) = model_override {
+                entry["model_override"] = selected.into();
+            }
+            writeln!(log, "{entry}")
         })();
         if let Err(err) = result {
             warn!(job_id = %self.job_id, %peer, %event, %err, "Failed writing job log");
@@ -533,6 +608,43 @@ impl MeshRouter {
 
     pub fn validate_request(&self, req: &RouteRequest) -> Result<PathBuf, MeshError> {
         let candidates = self.candidates(req)?;
+        if let Some(secs) = req.queue_timeout_secs {
+            if !(1..=MAX_REQUEST_QUEUE_TIMEOUT_SECS).contains(&secs) {
+                return Err(MeshError::InvalidOption(format!(
+                    "queue_timeout_secs must be between 1 and {MAX_REQUEST_QUEUE_TIMEOUT_SECS}"
+                )));
+            }
+        }
+        if let Some(model) = &req.model {
+            if !valid_model_name(model) {
+                return Err(MeshError::InvalidOption(
+                    "model must match ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$".into(),
+                ));
+            }
+            // Model names are not portable across vendor CLIs.
+            if candidates.len() != 1 || self.config.roles.contains_key(&req.target) {
+                return Err(MeshError::InvalidOption(
+                    "model override requires a single-peer target".into(),
+                ));
+            }
+            let peer = &self.config.peers[&candidates[0]];
+            if !MODEL_ADAPTERS.contains(&peer.adapter.as_str()) {
+                return Err(MeshError::InvalidOption(format!(
+                    "adapter '{}' cannot select a model",
+                    peer.adapter
+                )));
+            }
+            let args = match req.effective_mode() {
+                RequestMode::Agent => &peer.agent_args,
+                RequestMode::Quick => &peer.args,
+            };
+            if args_select_model(&peer.adapter, args) {
+                return Err(MeshError::InvalidOption(
+                    "model override conflicts with a model flag in the peer's configured args"
+                        .into(),
+                ));
+            }
+        }
         if req.effective_mode() == RequestMode::Agent
             && !candidates.iter().any(|peer| {
                 peer != &req.caller
@@ -599,17 +711,18 @@ impl MeshRouter {
     /// queue budget) this makes a single claim. With a deadline the agent job
     /// waits in the peer's queue until it is admitted or the deadline passes.
     /// When `wait_cooldown` is set it also waits out a cooldown that ends
-    /// before the deadline.
+    /// before the deadline, including a cooldown of the request's `model`
+    /// override.
     async fn admit<'a>(
         &'a self,
         peer: &'a str,
-        lease_secs: u64,
+        slot: SlotRequest<'_>,
         run: Option<&mut AgentRun<'_>>,
         deadline: Option<i64>,
         wait_cooldown: bool,
     ) -> Result<Admission<'a>, MeshError> {
         let Some(deadline) = deadline.filter(|_| run.is_some()) else {
-            return self.claim_once(peer, lease_secs, run.as_deref()).await;
+            return self.claim_once(peer, slot, run.as_deref()).await;
         };
         let run = run.expect("queued admission has a job");
         let capacity = self.live_capacity(peer);
@@ -630,13 +743,9 @@ impl MeshRouter {
                 run.log(peer, "queue_timeout");
                 return Ok(Admission::TimedOut);
             }
-            let claim = self.board.claim_peer_within(
-                peer,
-                &capacity,
-                lease_secs,
-                Some(&wait),
-                CLAIM_LOCK_WAIT,
-            );
+            let claim =
+                self.board
+                    .claim_peer_within(peer, &capacity, slot, Some(&wait), CLAIM_LOCK_WAIT);
             let mut cooldown_left = None;
             match claim {
                 Err(err) if is_contention(&err) => {
@@ -698,7 +807,7 @@ impl MeshRouter {
     async fn claim_once<'a>(
         &'a self,
         peer: &'a str,
-        lease_secs: u64,
+        slot: SlotRequest<'_>,
         run: Option<&AgentRun<'_>>,
     ) -> Result<Admission<'a>, MeshError> {
         let capacity = self.live_capacity(peer);
@@ -708,7 +817,7 @@ impl MeshRouter {
             let lock_wait = CLAIM_LOCK_WAIT.min(give_up.saturating_duration_since(Instant::now()));
             match self
                 .board
-                .claim_peer_within(peer, &capacity, lease_secs, None, lock_wait)
+                .claim_peer_within(peer, &capacity, slot, None, lock_wait)
             {
                 Err(err) if is_contention(&err) && Instant::now() < give_up => {
                     warn!(%peer, "State DB busy during claim; retrying");
@@ -743,10 +852,15 @@ impl MeshRouter {
         let task_id = run
             .as_ref()
             .map_or_else(|| Uuid::new_v4().to_string(), |run| run.job_id.to_owned());
-        // One queue budget per job, shared by every candidate peer.
-        let queue_budget = Duration::from_secs(self.config.queue_timeout_secs);
+        // One queue budget per job, shared by every candidate peer: the
+        // request's own queue timeout or the configured one. Worker startup
+        // (before the router existed) is charged to it once.
+        let queue_budget = Duration::from_secs(req.queue_timeout(&self.config));
         let queues = run.is_some() && !self.config.failover_when_busy;
-        let mut queued_for = Duration::ZERO;
+        let mut queued_for = run
+            .as_mut()
+            .and_then(|run| run.queue_started.take())
+            .map_or(Duration::ZERO, |started| started.elapsed());
         let eligible = |peer: &String| {
             (req.caller.is_empty() || peer != &req.caller)
                 && !self.ancestors.contains(peer)
@@ -791,6 +905,11 @@ impl MeshRouter {
             }
             let timeout_secs = self.config.timeout_for(peer_cfg, mode);
             let lease_secs = timeout_secs + 30;
+            // A model other than the peer's configured one gets its own cooldown.
+            let override_model = req
+                .model
+                .as_deref()
+                .filter(|model| peer_cfg.model.as_deref() != Some(*model));
             let remaining = queue_budget.saturating_sub(queued_for);
             let deadline = (queues && !remaining.is_zero()).then(|| {
                 chrono::Utc::now().timestamp_millis()
@@ -800,7 +919,10 @@ impl MeshRouter {
             let admission = self
                 .admit(
                     &peer_name,
-                    lease_secs,
+                    SlotRequest {
+                        lease_secs,
+                        model: override_model,
+                    },
                     run.as_mut(),
                     deadline,
                     last_eligible == Some(index),
@@ -881,7 +1003,7 @@ impl MeshRouter {
                     .iter()
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect(),
-                model: peer_cfg.model.clone(),
+                model: req.model.clone().or_else(|| peer_cfg.model.clone()),
                 timeout_secs,
                 command: peer_cfg.command.clone(),
                 args: match mode {
@@ -922,7 +1044,7 @@ impl MeshRouter {
             const MAX_RETRIES: usize = 2;
             for retry in 0..=MAX_RETRIES {
                 if let Some(run) = &run {
-                    run.log(&peer_name, "started");
+                    run.log_entry(&peer_name, "started", Some(req.model.is_some()));
                 }
                 let resp = self
                     .invoke_adapter(
@@ -944,11 +1066,11 @@ impl MeshRouter {
                 };
                 if let Some(run) = &run {
                     let event = match &resp {
-                        Ok(response) => format!("{:?}", response.status),
-                        Err(MeshError::Cancelled) => "cancelled".into(),
-                        Err(_) => "subprocess_error".into(),
+                        Ok(response) => response.status.event_name(),
+                        Err(MeshError::Cancelled) => "cancelled",
+                        Err(_) => "subprocess_error",
                     };
-                    run.log(&peer_name, &event);
+                    run.log(&peer_name, event);
                 }
                 match resp {
                     Ok(adapter_resp) if adapter_resp.status == AdapterErrorCode::Ok => {
@@ -971,11 +1093,14 @@ impl MeshRouter {
                         });
                     }
                     Ok(adapter_resp) => {
-                        let err_msg = redact_secrets(
-                            &adapter_resp.error_message.clone().unwrap_or_else(|| {
-                                format!("Adapter returned {:?}", adapter_resp.status)
-                            }),
-                            &secrets,
+                        let err_msg = redact_model(
+                            redact_secrets(
+                                &adapter_resp.error_message.clone().unwrap_or_else(|| {
+                                    format!("Adapter returned {:?}", adapter_resp.status)
+                                }),
+                                &secrets,
+                            ),
+                            req.model.as_deref(),
                         );
                         warn!(
                             peer = %peer_name,
@@ -1010,7 +1135,18 @@ impl MeshRouter {
                                 adapter_resp.status,
                                 &err_msg,
                             );
-                            lease.finish(health, cooldown_secs, Some(&err_msg))?;
+                            match (override_model, health) {
+                                // A rate limit on an override model says nothing
+                                // about the peer's other models. Auth and
+                                // missing-CLI failures stay peer-wide. The error
+                                // text is not kept: it can echo the model.
+                                (Some(model), PeerHealth::RateLimited) => lease
+                                    .finish_model_cooldown(
+                                        model,
+                                        cooldown_secs.unwrap_or_default(),
+                                    )?,
+                                _ => lease.finish(health, cooldown_secs, Some(&err_msg))?,
+                            }
                         }
                         record("failed", Some(&err_msg))?;
                         attempts.push(PeerAttempt {
@@ -1033,7 +1169,10 @@ impl MeshRouter {
                         return Err(MeshError::Cancelled);
                     }
                     Err(sub_err) => {
-                        let err_msg = redact_secrets(&sub_err.to_string(), &secrets);
+                        let err_msg = redact_model(
+                            redact_secrets(&sub_err.to_string(), &secrets),
+                            req.model.as_deref(),
+                        );
                         lease.finish(PeerHealth::Ready, None, Some(&err_msg))?;
                         record("subprocess_error", Some(&err_msg))?;
                         attempts.push(PeerAttempt {
@@ -1358,6 +1497,7 @@ mod tests {
         let detail = cooldown_detail(&CooldownInfo {
             until: Some(until),
             health: PeerHealth::RateLimited,
+            model_only: false,
         });
         assert_eq!(
             detail,
@@ -1370,6 +1510,7 @@ mod tests {
             cooldown_detail(&CooldownInfo {
                 until: None,
                 health: PeerHealth::Dead,
+                model_only: false,
             }),
             "Peer unavailable until reset (dead)"
         );
@@ -1415,12 +1556,13 @@ mod tests {
             job_id: &job_id,
             directory: &dir,
             set_running: &mut set_running,
+            queue_started: None,
         };
         let start = Instant::now();
         let admission = router
             .admit(
                 "peer",
-                60,
+                SlotRequest::lease(60),
                 Some(&mut run),
                 Some(deadline_in(Duration::from_secs(1))),
                 true,
@@ -1447,6 +1589,7 @@ mod tests {
             job_id: &job_id,
             directory: &dir,
             set_running: &mut set_running,
+            queue_started: None,
         };
         let cancel = dir.join("cancel");
         let canceller = tokio::spawn(async move {
@@ -1457,7 +1600,7 @@ mod tests {
         let result = router
             .admit(
                 "peer",
-                60,
+                SlotRequest::lease(60),
                 Some(&mut run),
                 Some(deadline_in(Duration::from_secs(30))),
                 true,
@@ -1485,12 +1628,13 @@ mod tests {
             job_id: &job_id,
             directory: &dir,
             set_running: &mut set_running,
+            queue_started: None,
         };
         let start = Instant::now();
         let admission = router
             .admit(
                 "peer",
-                60,
+                SlotRequest::lease(60),
                 Some(&mut run),
                 Some(deadline_in(Duration::from_secs(30))),
                 true,
@@ -1540,6 +1684,7 @@ mod tests {
             job_id: &job_id,
             directory: &dir,
             set_running: &mut set_running,
+            queue_started: None,
         };
         let req = RouteRequest {
             target: "peer".into(),
@@ -1550,6 +1695,8 @@ mod tests {
             readonly: false,
             mode: RequestMode::Agent,
             working_dir: Some(dir.clone()),
+            model: None,
+            queue_timeout_secs: None,
         };
         let result = router.route_agent(req, run).await;
         assert!(
@@ -1585,13 +1732,14 @@ mod tests {
             job_id: &job_id,
             directory: &dir,
             set_running: &mut set_running,
+            queue_started: None,
         };
         let start = Instant::now();
         // `admit` returns only after its queue guard has been dropped.
         let admission = router
             .admit(
                 "peer",
-                60,
+                SlotRequest::lease(60),
                 Some(&mut run),
                 Some(deadline_in(Duration::from_millis(300))),
                 true,
@@ -1611,7 +1759,9 @@ mod tests {
         let (router, dir) = file_router();
         let (release, holder) = hold_write_lock(&dir.join("state.db"));
         let start = Instant::now();
-        let result = router.admit("peer", 60, None, None, false).await;
+        let result = router
+            .admit("peer", SlotRequest::lease(60), None, None, false)
+            .await;
         let elapsed = start.elapsed();
         assert!(matches!(result, Err(MeshError::Db(_))));
         // No lock wait runs past the budget; previously the last claim could
@@ -1662,7 +1812,13 @@ mod tests {
         let claim = || {
             router
                 .board
-                .claim_peer_within("peer", &capacity, 60, None, CLAIM_LOCK_WAIT)
+                .claim_peer_within(
+                    "peer",
+                    &capacity,
+                    SlotRequest::lease(60),
+                    None,
+                    CLAIM_LOCK_WAIT,
+                )
                 .unwrap()
         };
         let Admission::Granted(first) = claim() else {
@@ -1761,7 +1917,13 @@ mod tests {
         let capacity = router.live_capacity("peer");
         let Admission::Granted(_running) = router
             .board
-            .claim_peer_within("peer", &capacity, 60, None, CLAIM_LOCK_WAIT)
+            .claim_peer_within(
+                "peer",
+                &capacity,
+                SlotRequest::lease(60),
+                None,
+                CLAIM_LOCK_WAIT,
+            )
             .unwrap()
         else {
             panic!("expected lease")
@@ -1774,7 +1936,13 @@ mod tests {
                 let capacity = router.live_capacity("peer");
                 let admission = router
                     .board
-                    .claim_peer_within("peer", &capacity, 60, None, Duration::from_secs(5))
+                    .claim_peer_within(
+                        "peer",
+                        &capacity,
+                        SlotRequest::lease(60),
+                        None,
+                        Duration::from_secs(5),
+                    )
                     .unwrap();
                 crate::db::tests::stop_reporting_lock_wait();
                 matches!(
@@ -1821,7 +1989,13 @@ mod tests {
                 let claim = || {
                     router
                         .board
-                        .claim_peer_within("peer", &capacity, 60, None, CLAIM_LOCK_WAIT)
+                        .claim_peer_within(
+                            "peer",
+                            &capacity,
+                            SlotRequest::lease(60),
+                            None,
+                            CLAIM_LOCK_WAIT,
+                        )
                         .unwrap()
                 };
                 let first = claim();
@@ -1846,6 +2020,232 @@ mod tests {
             };
             assert_eq!(outcome, (2, true, true));
         });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn request_json_without_new_fields_still_deserializes() {
+        // Shape written by workers before per-request options existed.
+        let old = r#"{"target":"peer","prompt":"Run","caller":"human","depth":1,
+            "include_diff":false,"readonly":false,"mode":"agent","working_dir":"/work"}"#;
+        let req: RouteRequest = serde_json::from_str(old).unwrap();
+        assert_eq!(req.model, None);
+        assert_eq!(req.queue_timeout_secs, None);
+        let config = toml::from_str::<MeshConfig>("").unwrap();
+        assert_eq!(req.queue_timeout(&config), config.queue_timeout_secs);
+    }
+
+    fn quick_request(target: &str) -> RouteRequest {
+        serde_json::from_str(&format!(
+            r#"{{"target":"{target}","prompt":"x","caller":"c","depth":0,"include_diff":false,"readonly":false}}"#
+        ))
+        .unwrap()
+    }
+
+    fn router(config: &str) -> MeshRouter {
+        let config = toml::from_str::<MeshConfig>(config).unwrap();
+        MeshRouter::new(config, Blackboard::open_in_memory().unwrap(), "/")
+    }
+
+    #[test]
+    fn configured_queue_timeout_is_not_capped() {
+        // The global setting accepts values up to u32::MAX; only an explicit
+        // per-request value is limited to one day.
+        let config = toml::from_str::<MeshConfig>("queue_timeout_secs = 90000").unwrap();
+        let mut req = quick_request("p");
+        assert_eq!(req.queue_timeout(&config), 90_000);
+        req.queue_timeout_secs = Some(30);
+        assert_eq!(req.queue_timeout(&config), 30);
+    }
+
+    #[test]
+    fn out_of_range_queue_timeout_is_rejected() {
+        let router = router("[peers.p]\nadapter = \"mock\"\n");
+        for secs in [0, MAX_REQUEST_QUEUE_TIMEOUT_SECS + 1, u64::MAX] {
+            let mut req = quick_request("p");
+            req.queue_timeout_secs = Some(secs);
+            let err = router.validate_request(&req).unwrap_err();
+            assert!(
+                matches!(&err, MeshError::InvalidOption(detail) if detail.contains("queue_timeout_secs")),
+                "{secs}: {err}"
+            );
+        }
+        for secs in [1, MAX_REQUEST_QUEUE_TIMEOUT_SECS] {
+            let mut req = quick_request("p");
+            req.queue_timeout_secs = Some(secs);
+            router.validate_request(&req).unwrap();
+        }
+    }
+
+    #[test]
+    fn model_override_needs_a_model_capable_adapter_without_model_args() {
+        let router = router(
+            r#"
+            [peers.window]
+            adapter = "dbus"
+            [peers.pinned]
+            adapter = "claude"
+            args = ["--model", "configured"]
+            [peers.pinned_eq]
+            adapter = "vibe"
+            agent_args = ["--model=configured"]
+            [peers.codex_pinned]
+            adapter = "codex"
+            args = ["-mconfigured"]
+            [peers.free]
+            adapter = "codex"
+            args = ["--json"]
+            "#,
+        );
+        let check = |target: &str, agent: bool| {
+            let mut req = quick_request(target);
+            req.model = Some("override".into());
+            if agent {
+                req.mode = RequestMode::Agent;
+                req.working_dir = Some("/".into());
+            }
+            router.validate_request(&req)
+        };
+        let err = check("window", false).unwrap_err().to_string();
+        assert!(err.contains("cannot select a model"), "{err}");
+        for (target, agent) in [
+            ("pinned", false),
+            ("pinned_eq", true),
+            ("codex_pinned", false),
+        ] {
+            let err = check(target, agent).unwrap_err().to_string();
+            assert!(
+                err.contains("conflicts with a model flag"),
+                "{target}: {err}"
+            );
+        }
+        // The flag only matters in the mode whose args are used.
+        check("pinned_eq", false).unwrap();
+        check("free", false).unwrap();
+    }
+
+    #[test]
+    fn log_write_failure_diagnostic_omits_request_data() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let missing = std::env::temp_dir().join(format!("octo-missing-{}", Uuid::new_v4()));
+        let mut set_running = |_: bool| Ok(());
+        let run = AgentRun {
+            job_id: "job",
+            directory: &missing,
+            set_running: &mut set_running,
+            queue_started: None,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            run.log_entry("peer", "started", Some(true));
+        });
+        let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("Failed writing job log"), "{logged}");
+        assert!(logged.contains("started"), "{logged}");
+        assert!(!logged.contains("model="), "{logged}");
+    }
+
+    #[test]
+    fn model_names_are_validated() {
+        for ok in ["test-model-x", "gpt-6.2", "org/model:tag@v1", "a"] {
+            assert!(valid_model_name(ok), "{ok}");
+        }
+        let long = "a".repeat(129);
+        for bad in ["", "-x", "a b", "a;b", "é", long.as_str()] {
+            assert!(!valid_model_name(bad), "{bad}");
+        }
+        assert!(valid_model_name(&"a".repeat(128)));
+    }
+
+    #[test]
+    fn redacts_the_model_override_in_diagnostics() {
+        let text = "quota reached for canary-model-1234".to_string();
+        assert_eq!(
+            redact_model(text.clone(), Some("canary-model-1234")),
+            "quota reached for ***"
+        );
+        assert_eq!(redact_model(text.clone(), None), text);
+    }
+
+    #[test]
+    fn model_cooldown_detail_names_the_override() {
+        let until = chrono::Utc::now();
+        let detail = cooldown_detail(&CooldownInfo {
+            until: Some(until),
+            health: PeerHealth::RateLimited,
+            model_only: true,
+        });
+        assert_eq!(
+            detail,
+            format!(
+                "Model override on cooldown until {} (rate_limited)",
+                until.to_rfc3339()
+            )
+        );
+    }
+
+    fn agent_request(dir: &Path, queue_timeout_secs: Option<u64>) -> RouteRequest {
+        RouteRequest {
+            target: "peer".into(),
+            prompt: "hello".into(),
+            caller: String::new(),
+            depth: 0,
+            include_diff: false,
+            readonly: false,
+            mode: RequestMode::Agent,
+            working_dir: Some(dir.to_owned()),
+            model: None,
+            queue_timeout_secs,
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_startup_is_charged_to_the_request_queue_budget_once() {
+        let (router, dir) = file_router();
+        std::fs::write(dir.join("events.jsonl"), b"").unwrap();
+        // Another job holds the only slot for the whole test.
+        let Admission::Granted(_held) = router.board.claim_peer("peer", 1, 60, None).unwrap()
+        else {
+            panic!("expected lease")
+        };
+        let job_id = Uuid::new_v4().to_string();
+        let mut set_running = |_: bool| Ok::<(), MeshError>(());
+        // Startup already used two of the request's three seconds.
+        let run = AgentRun {
+            job_id: &job_id,
+            directory: &dir,
+            set_running: &mut set_running,
+            queue_started: Instant::now().checked_sub(Duration::from_secs(2)),
+        };
+        let start = Instant::now();
+        let result = router.route_agent(agent_request(&dir, Some(3)), run).await;
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(result, Err(MeshError::QueueTimeout { .. })),
+            "{result:?}"
+        );
+        // Only the remaining second is spent queueing, not the full budget,
+        // and not the configured default.
+        assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1900), "{elapsed:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

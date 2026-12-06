@@ -1,0 +1,3 @@
+# Synthetic, non-secret test placeholder in already-published history. The
+# test now builds its placeholder at runtime, so no such literal remains.
+203845e44c88488891b95803216f9a93efde2c90:crates/octo-cli/tests/request_options_integration.rs:generic-api-key:198

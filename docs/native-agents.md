@@ -75,7 +75,10 @@ file (such as a FIFO), the last good value is kept. All other settings are
 fixed when a job starts.
 
 `queue_timeout_secs` defaults to 1800. It is one budget per job, shared by
-every candidate peer in a role chain. A candidate reached after the budget
+every candidate peer in a role chain. A request can set its own budget with
+`octo ask --queue-timeout <secs>` or the `mesh_ask` argument
+`queue_timeout_secs`; worker startup, including SQLite lock waits, is charged
+to the budget once. A candidate reached after the budget
 is spent gets one immediate claim and is then skipped.
 Jobs start `queued`, become `running` on admission, and finish as
 `succeeded`, `failed`, `cancelled`, or `interrupted`. A later peer

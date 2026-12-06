@@ -158,6 +158,93 @@ octo job result <job-id>
 octo job cancel <job-id>
 ```
 
+### Per-request model and queue wait
+
+`--model <name>` (MCP: `model`) picks the model for one request and overrides
+the peer's configured `model`. Names must match
+`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`. The request is rejected with
+`invalid_request` (CLI exit code 2; MCP error text starting with
+`mesh_ask failed: invalid_request:`) when:
+
+- the target is a role, because model names are not portable across CLIs;
+- the peer's adapter cannot select a model (`dbus`);
+- the peer's configured `args` (quick mode) or `agent_args` (agent mode)
+  already contain a model flag (`--model`, `--model=…`, or `-m` for Codex).
+
+Job event logs record `"model_override": true|false` on each `started` event,
+never the model name. A rate limit (or a quick-mode timeout) on an override
+model that differs from the peer's configured model cools down only that model
+on that peer; a reset hint in the error extends it as for a peer cooldown.
+Authentication and missing-CLI failures still cool down the whole peer, and so
+does any failure of the configured model. Agent-mode timeouts count toward the
+peer's timeout strikes as for any other request. The cooldown is checked in
+the same transaction that grants the peer slot, so a request queued behind the
+failing job does not start with the cooled-down model. As with a peer
+cooldown, an agent job waits out a model cooldown that ends within its queue
+budget (event `cooldown_wait`); a longer one fails the job at once and the
+attempt detail names the end time. The database stores a
+SHA-256 digest of the model name, not the name, and drops expired entries.
+Adapter error text that echoes a submitted model name is stored and returned
+with the name masked as `***` in task history, peer health and job results.
+`octo reset` clears peer and model cooldowns in one transaction. Binaries
+without model overrides ignore the model cooldown table, so on a shared
+database run `octo reset` from a binary that has this feature to clear them.
+
+`--queue-timeout <secs>` (MCP: `queue_timeout_secs`) sets the queue budget of
+an agent job: how long it may wait for a free peer slot, or for a short
+cooldown on its last candidate, before it fails. It
+overrides the global `queue_timeout_secs` for that request and must be in
+1..=86400; other values, including negative, non-numeric and overflowing
+ones, are rejected with `invalid_request`. Other request errors, such as a
+missing `--working-dir`, keep their existing message and exit code 1. MCP accepts integral JSON numbers
+such as `1.0` and rejects `null`. The global setting is not capped. The budget
+starts when the job worker starts, on a monotonic clock, and covers the
+worker's SQLite startup and every wait for the SQLite lock before the first
+peer slot is granted. Startup, including peer registration, keeps retrying
+the SQLite lock for what is left of the budget, not SQLite's default 5 s
+wait, in short waits, and `octo job cancel` ends it within about a quarter
+second. Startup is charged to the budget once; every candidate peer in a
+role chain then shares what is left, so a fallback peer gets only the rest of
+the budget, not a fresh one. Nothing queues in quick mode or with
+`failover_when_busy = true`, so the option has no effect on peer slots there:
+a busy peer is skipped immediately. Worker startup still waits at most the
+budget for the SQLite lock.
+
+Route direct vendor CLI calls through the mesh so they respect peer capacity,
+cooldowns and `octo status`:
+
+```bash
+# Before: bypasses the queue, leases and cooldowns
+#   claude -p --model some-model "Review the diff"
+# After:
+set -euo pipefail
+job=$(octo ask claude_primary "Review the diff" --mode agent \
+  --working-dir "$PWD" --model some-model --queue-timeout 900 |
+  jq -er '.job_id | strings | select(length > 0)')
+deadline=$((SECONDS + 3600))
+while :; do
+  state=$(octo job status "$job" | jq -er .state)
+  case "$state" in
+    succeeded | failed | cancelled | interrupted) break ;;
+  esac
+  if ((SECONDS >= deadline)); then
+    echo "job $job still $state after one hour" >&2
+    exit 1
+  fi
+  sleep 5
+done
+octo job result "$job"
+if [[ $state != succeeded ]]; then
+  echo "job $job ended $state" >&2
+  exit 1
+fi
+```
+
+`set -e` stops the script when submission, status polling or JSON parsing
+fails. `jq -e` rejects a missing, null, non-string or empty `job_id` and a
+missing or null `state`. `octo job result` exits 0 for any finished job, so
+the script prints the outcome and then exits 1 unless the job succeeded.
+
 Jobs survive MCP disconnects and CLI exit. The job state and attempt log live
 under `.octomesh/`. See the working directory rules, timeout settings, and
 the proposed live-config additions in the [native agent job guide](docs/native-agents.md).
