@@ -377,7 +377,6 @@ const STORE_CHOICES: &str = "implicit-store-choices";
 /// Stable entries for `cwd` and the former store `db`: paths resolved through
 /// symlinks where they exist, so the same choice is found from every alias.
 fn choice_keys(cwd: &Path, db: &Path) -> [Vec<u8>; 2] {
-    use std::os::unix::ffi::OsStrExt;
     let db = match (db.parent(), db.file_name()) {
         (Some(parent), Some(name)) => parent
             .canonicalize()
@@ -386,8 +385,38 @@ fn choice_keys(cwd: &Path, db: &Path) -> [Vec<u8>; 2] {
         _ => db.to_owned(),
     };
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-    let entry = |kind: &[u8], path: &Path| [kind, path.as_os_str().as_bytes()].concat();
+    let entry = |kind: &[u8], path: &Path| [kind, &choice_path_bytes(path)].concat();
     [entry(b"dir:", &cwd), entry(b"store:", &db)]
+}
+
+/// The NUL-free byte form of `path` inside a store-choice entry: the raw
+/// bytes on Unix (the format existing entries use, and a Unix path cannot
+/// contain NUL), and the hexadecimal UTF-16 code units on Windows, which keep
+/// unpaired surrogates distinct without relying on an unstable encoding.
+#[cfg(unix)]
+fn choice_path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn choice_path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    hex_wide_units(path.as_os_str().encode_wide())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn choice_path_bytes(path: &Path) -> Vec<u8> {
+    hex_wide_units(path.to_string_lossy().encode_utf16())
+}
+
+/// Lower-case hexadecimal, four digits per UTF-16 code unit.
+#[cfg(any(test, not(unix)))]
+fn hex_wide_units(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    units
+        .into_iter()
+        .flat_map(|unit| format!("{unit:04x}").into_bytes())
+        .collect()
 }
 
 /// Whether implicit discovery already chose `workspace_store` for one of `keys`.
@@ -2283,5 +2312,46 @@ mod tests {
         let payload = error_payload("internal", "boom", &paths);
         assert_eq!(payload["error"]["config"], "/c\u{fffd}.toml");
         assert_eq!(payload["error"]["db"], "st\u{fffd}ate.db");
+    }
+
+    /// Store-choice keys on Unix keep the format earlier builds wrote (kind
+    /// prefix plus raw path bytes), so recorded choices stay valid, and they
+    /// round-trip through the NUL-separated choices file.
+    #[cfg(unix)]
+    #[test]
+    fn store_choice_keys_keep_raw_unix_bytes_and_round_trip() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join(OsString::from_vec(b"w\xffork".to_vec()));
+        fs::create_dir(&cwd).unwrap();
+        let former = cwd.join(".octomesh").join("state.db");
+        let [dir_key, store_key] = choice_keys(&cwd, &former);
+        assert_eq!(dir_key, [b"dir:", cwd.as_os_str().as_bytes()].concat());
+        assert_eq!(
+            store_key,
+            [b"store:", former.as_os_str().as_bytes()].concat()
+        );
+
+        let workspace = root.join(".octomesh").join("state.db");
+        let keys = [dir_key, store_key];
+        assert!(!workspace_chosen(&workspace, &keys));
+        record_workspace_choice(&workspace, &keys);
+        assert!(workspace_chosen(&workspace, &keys[..1]));
+        assert!(workspace_chosen(&workspace, &keys[1..]));
+        let other = choice_keys(&root, &root.join("state.db"));
+        assert!(!workspace_chosen(&workspace, &other));
+    }
+
+    /// The non-Unix key encoding never emits NUL (the entry separator) and
+    /// keeps distinct code units, including unpaired surrogates, distinct.
+    #[test]
+    fn wide_path_encoding_is_nul_free_and_injective() {
+        assert_eq!(hex_wide_units("C:\\a".encode_utf16()), b"0043003a005c0061");
+        let lone = hex_wide_units([0x0061, 0xd800]);
+        let replaced = hex_wide_units([0x0061, 0xfffd]);
+        assert_eq!(lone, b"0061d800");
+        assert_ne!(lone, replaced);
+        assert!(!hex_wide_units([0x0000, 0x0100]).contains(&0));
     }
 }
