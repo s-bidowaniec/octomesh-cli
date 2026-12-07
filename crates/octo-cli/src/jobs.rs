@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use crate::mesh_router_with;
+use crate::{load_config, mesh_router_with};
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use octo_core::db::WORKER_LOCK_FILE;
@@ -8,13 +8,15 @@ use octo_core::{db::DbError, AgentRun, MeshConfig, MeshError};
 use octo_core::{MeshRouter, RouteRequest, RouteResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 #[cfg(unix)]
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::fs::DirBuilder;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -26,6 +28,27 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use uuid::Uuid;
 
+/// Typed job-lookup failures, mapped to stable CLI error codes in `main`.
+#[derive(Debug)]
+pub(crate) enum JobError {
+    InvalidId(String),
+    Unknown { id: String, jobs_root: PathBuf },
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidId(id) if id.is_empty() => write!(f, "Invalid job id: empty"),
+            Self::InvalidId(id) => write!(f, "Invalid job id '{id}'"),
+            Self::Unknown { id, jobs_root } => {
+                write!(f, "Unknown job id {id} (jobs: {})", jobs_root.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for JobError {}
+
 #[derive(Clone)]
 pub(crate) struct Jobs {
     root: PathBuf,
@@ -34,10 +57,64 @@ pub(crate) struct Jobs {
 #[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 struct PendingJob {
+    /// The selected config path. A path that is not UTF-8 (for example a
+    /// symlink alias with a non-UTF-8 name) is written as its raw bytes;
+    /// older documents hold it as a JSON string, which still decodes.
+    #[serde(with = "native_path")]
     config: PathBuf,
+    #[serde(with = "native_path")]
     db: PathBuf,
+    #[serde(with = "native_path")]
     cwd: PathBuf,
     request: RouteRequest,
+    /// The configuration that admitted the request. The worker routes with
+    /// it, so an edit of the config file after submission (or while an MCP
+    /// server still serves the previous version) cannot change the peers,
+    /// roles, capacities or working-directory rules a job runs under.
+    /// Documents written before this field existed fall back to `config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_snapshot: Option<MeshConfig>,
+    /// The snapshot's resolved `adapter_runner_dir` as raw native bytes. It
+    /// can come from an inherited `OCTOMESH_RUNNER_DIR` that is not UTF-8,
+    /// which a JSON path cannot hold, so it travels outside the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_dir: Option<Vec<u8>>,
+}
+
+/// Serde for a native path: a JSON string when it is valid UTF-8 (the only
+/// form older documents use), otherwise an array of its raw bytes.
+#[cfg(unix)]
+mod native_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::{Path, PathBuf};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Encoded {
+        Text(String),
+        Bytes(Vec<u8>),
+    }
+
+    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        match path.to_str() {
+            Some(text) => text.serialize(serializer),
+            None => path.as_os_str().as_encoded_bytes().serialize(serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        Ok(match Encoded::deserialize(deserializer)? {
+            Encoded::Text(text) => PathBuf::from(text),
+            Encoded::Bytes(bytes) => bytes_to_path(bytes),
+        })
+    }
+
+    fn bytes_to_path(bytes: Vec<u8>) -> PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +147,14 @@ pub(crate) struct JobStatus {
 }
 
 impl JobStatus {
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.state.terminal()
+    }
+
+    pub(crate) fn succeeded(&self) -> bool {
+        self.state == State::Succeeded
+    }
+
     fn set_state(&mut self, directory: &Path, state: State) -> Result<()> {
         self.state = state;
         self.updated_at = chrono::Utc::now();
@@ -131,13 +216,43 @@ impl Jobs {
         state_dir.join(name)
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether this store holds a job directory for `id`, without reading it.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        Uuid::parse_str(id).is_ok_and(|uuid| self.root.join(uuid.to_string()).is_dir())
+    }
+
     fn directory(&self, id: &str) -> Result<PathBuf> {
-        let uuid = Uuid::parse_str(id).context("Invalid job id")?;
+        let uuid = Uuid::parse_str(id).map_err(|_| JobError::InvalidId(id.to_owned()))?;
         let directory = self.root.join(uuid.to_string());
-        if !directory.is_dir() {
-            bail!("Unknown job id {uuid}");
+        let unknown = || {
+            JobError::Unknown {
+                id: uuid.to_string(),
+                jobs_root: self.root.clone(),
+            }
+            .into()
+        };
+        // Only a missing entry means an unknown job; a permission or other
+        // I/O error is reported as such instead of `unknown_job`.
+        match fs::metadata(&directory) {
+            Ok(meta) if meta.is_dir() => Ok(directory),
+            Ok(_) => Err(unknown()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(unknown())
+            }
+            Err(err) => Err(anyhow::Error::new(err).context(format!(
+                "Could not access job directory {}",
+                directory.display()
+            ))),
         }
-        Ok(directory)
     }
 
     #[cfg(unix)]
@@ -150,6 +265,15 @@ impl Jobs {
         mut request: RouteRequest,
     ) -> Result<JobStatus> {
         request.working_dir = Some(router.validate_request(&request)?);
+        // `config` is the absolute selected path and is not resolved here, so
+        // a removed or replaced file cannot fail a snapshot-served submission.
+        // Symlinks stay unresolved: nested callbacks re-read the path that was
+        // selected, never a target it has since been switched away from.
+        let mut snapshot = router.config().clone();
+        let runner_dir = snapshot
+            .adapter_runner_dir
+            .take()
+            .map(|dir| dir.into_os_string().into_vec());
         let pending = PendingJob {
             // Keep symlink components so the worker's live capacity follows
             // a retargeted config link.
@@ -157,6 +281,8 @@ impl Jobs {
             db: db.canonicalize()?,
             cwd: cwd.to_owned(),
             request,
+            config_snapshot: Some(snapshot),
+            runner_dir,
         };
         self.launch(pending, std::env::current_exe()?.as_os_str())
     }
@@ -361,9 +487,21 @@ async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult
         return Err(MeshError::Cancelled.into());
     }
     let pending = pending?;
-    // Config parse errors can contain snippets of the user's config.
+    // Config errors are reduced to a generic message in the job result:
+    // parse errors can contain snippets of the user's config.
     let load_error = || anyhow::anyhow!("Could not load worker configuration or blackboard");
-    let config = MeshConfig::load_from_path(&pending.config).map_err(|_| load_error())?;
+    let config: MeshConfig = match pending.config_snapshot {
+        Some(mut config) => {
+            if let Some(dir) = pending.runner_dir {
+                config.adapter_runner_dir = Some(PathBuf::from(OsString::from_vec(dir)));
+            }
+            // Every setting comes from the snapshot except `max_concurrent`,
+            // which admission keeps reading live from the selected path
+            // (`mesh_router_with` sets it as the snapshot's source path).
+            config
+        }
+        None => load_config(&pending.config).map_err(|_| load_error())?,
+    };
     let budget_secs = pending.request.queue_timeout(&config);
     // Each startup lock wait is a short slice of what this absolute deadline
     // leaves, and a busy step is retried until it passes or the job is
@@ -374,18 +512,27 @@ async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult
         deadline,
         cancelled: &cancelled,
     });
-    let router = mesh_router_with(config, &pending.config, &pending.db, &pending.cwd, bound)
-        .map_err(|err| match err.downcast_ref::<DbError>() {
-            Some(DbError::Cancelled) => MeshError::Cancelled.into(),
-            Some(db) if db.is_busy() && deadline.is_some_and(|d| Instant::now() >= d) => {
-                MeshError::QueueTimeout {
-                    peer: pending.request.target.clone(),
-                    seconds: budget_secs,
-                }
-                .into()
+    // A snapshot carries the runner dir the submitter resolved (absolute), so
+    // the base only matters for requests written without a snapshot.
+    let router = mesh_router_with(
+        &pending.config,
+        config,
+        &pending.db,
+        &pending.cwd,
+        &pending.cwd,
+        bound,
+    )
+    .map_err(|err| match err.downcast_ref::<DbError>() {
+        Some(DbError::Cancelled) => MeshError::Cancelled.into(),
+        Some(db) if db.is_busy() && deadline.is_some_and(|d| Instant::now() >= d) => {
+            MeshError::QueueTimeout {
+                peer: pending.request.target.clone(),
+                seconds: budget_secs,
             }
-            _ => load_error(),
-        })?;
+            .into()
+        }
+        _ => load_error(),
+    })?;
     let job_id = status.job_id.clone();
     let mut set_running = |running| {
         let state = if running {
@@ -417,6 +564,7 @@ async fn execute(directory: &Path, status: &mut JobStatus) -> Result<RouteResult
 mod tests {
     use super::*;
     use octo_core::RequestMode;
+    use std::os::unix::ffi::OsStrExt;
 
     fn pending(root: &Path) -> PendingJob {
         PendingJob {
@@ -435,7 +583,83 @@ mod tests {
                 model: None,
                 queue_timeout_secs: None,
             },
+            config_snapshot: None,
+            runner_dir: None,
         }
+    }
+
+    #[test]
+    fn non_utf8_runner_dir_survives_the_worker_handoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = pending(temp.path());
+        job.config_snapshot = Some(
+            MeshConfig::parse("[roles]\nfast = [\"solo\"]\n[peers.solo]\nadapter = \"mock\"\n")
+                .unwrap(),
+        );
+        let raw = b"/tmp/runner-\xff\xfe".to_vec();
+        job.runner_dir = Some(raw.clone());
+        let text = serde_json::to_vec(&job).expect("a non-UTF-8 runner dir serializes");
+        let parsed: PendingJob = serde_json::from_slice(&text).unwrap();
+        assert_eq!(parsed.runner_dir.as_deref(), Some(raw.as_slice()));
+        assert_eq!(
+            PathBuf::from(OsString::from_vec(parsed.runner_dir.unwrap()))
+                .as_os_str()
+                .as_bytes(),
+            raw.as_slice()
+        );
+    }
+
+    #[test]
+    fn non_utf8_pending_paths_survive_and_older_documents_decode() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = pending(temp.path());
+        let mut raw = temp.path().as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b"/al\xffias.toml");
+        job.config = PathBuf::from(OsString::from_vec(raw.clone()));
+        let text = serde_json::to_vec(&job).expect("a non-UTF-8 config path serializes");
+        let parsed: PendingJob = serde_json::from_slice(&text).unwrap();
+        assert_eq!(parsed.config.as_os_str().as_bytes(), raw.as_slice());
+        assert_eq!(parsed.db, job.db);
+
+        // UTF-8 paths keep the string form older workers and documents use.
+        let utf8 = pending(temp.path());
+        let value = serde_json::to_value(&utf8).unwrap();
+        assert_eq!(value["config"], utf8.config.to_str().unwrap());
+        let legacy = serde_json::json!({
+            "config": "/w/octomesh.toml",
+            "db": "/w/state.db",
+            "cwd": "/w",
+            "request": value["request"],
+        });
+        let parsed: PendingJob = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.config, Path::new("/w/octomesh.toml"));
+        assert_eq!(parsed.cwd, Path::new("/w"));
+    }
+
+    #[test]
+    fn pending_job_documents_keep_the_admitting_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = pending(temp.path());
+
+        // A document written before snapshots existed still parses and
+        // falls back to the config path.
+        let mut legacy = serde_json::to_value(&job).unwrap();
+        assert!(legacy.get("config_snapshot").is_none());
+        legacy.as_object_mut().unwrap().remove("config_snapshot");
+        let parsed: PendingJob = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.config_snapshot.is_none());
+        assert_eq!(parsed.config, job.config);
+
+        let config = MeshConfig::parse(
+            "[roles]\nfast = [\"solo\"]\n[peers.solo]\nadapter = \"mock\"\nmax_concurrent = 3\n",
+        )
+        .unwrap();
+        job.config_snapshot = Some(config);
+        let parsed: PendingJob =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        let snapshot = parsed.config_snapshot.unwrap();
+        assert_eq!(snapshot.roles["fast"], ["solo"]);
+        assert_eq!(snapshot.max_concurrent_for_peer("solo"), 3);
     }
 
     fn stage_job(jobs: &Jobs, pending: &PendingJob, state: State) -> (JobStatus, PathBuf, File) {

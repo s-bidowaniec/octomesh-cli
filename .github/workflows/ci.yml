@@ -36,6 +36,23 @@ jobs:
       - run: cargo test --workspace --doc --locked
       - run: cargo doc --workspace --no-deps --locked
 
+  windows:
+    name: Windows CLI Build Check
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+      # Unix-only APIs must stay behind cfg(unix): the CLI builds on Windows.
+      - run: cargo check --locked -p octo-cli --bin octo
+
   python:
     name: Python Lint & Adapter Tests
     runs-on: ubuntu-latest
@@ -73,16 +90,17 @@ jobs:
   quality:
     name: quality / gate
     if: always()
-    needs: [rust, python, gitleaks]
+    needs: [rust, windows, python, gitleaks]
     runs-on: ubuntu-latest
     steps:
       - name: Require each quality job to pass
         env:
           RUST_RESULT: ${{ needs.rust.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
           PYTHON_RESULT: ${{ needs.python.result }}
           GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
         run: |
-          for job in RUST_RESULT PYTHON_RESULT GITLEAKS_RESULT; do
+          for job in RUST_RESULT WINDOWS_RESULT PYTHON_RESULT GITLEAKS_RESULT; do
             result="${!job}"
             if [[ "$result" != success ]]; then
               echo "$job ended with ${result:-missing}" >&2

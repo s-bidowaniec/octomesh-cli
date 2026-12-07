@@ -569,6 +569,41 @@ impl Blackboard {
         Ok(())
     }
 
+    /// Whether the blackboard file at `path` holds any message, task or
+    /// handoff. The file is opened read-only, so this never creates, migrates
+    /// or locks it for writing. A missing path holds nothing; a file that
+    /// exists but cannot be inspected counts as holding records, so callers
+    /// that use this to decide whether a store is in use stay conservative.
+    pub fn holds_records(path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref();
+        if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        let inspect = || -> Result<bool, rusqlite::Error> {
+            let conn =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(DEFAULT_LOCK_WAIT)?;
+            for table in ["messages", "task_history", "handoffs"] {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )?;
+                if exists
+                    && conn.query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                        [],
+                        |row| row.get(0),
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        inspect().unwrap_or(true)
+    }
+
     pub fn open_in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         let board = Self {

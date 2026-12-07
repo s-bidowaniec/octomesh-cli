@@ -1,0 +1,1 @@
+{"error":{"code":"unknown_job","config":"/path/to/ws/octomesh.toml","db":"/path/to/ws/.octomesh/state.db","message":"Unknown job id"}}

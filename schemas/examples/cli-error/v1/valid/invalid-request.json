@@ -1,0 +1,1 @@
+{"error":{"code":"invalid_request","config":"/path/to/ws/octomesh.toml","db":"/path/to/ws/.octomesh/state.db","message":"readonly cannot be combined with agent mode; readonly requests run in quick mode"},"schema_version":"cli-error/1"}

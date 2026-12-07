@@ -349,6 +349,11 @@ fn agent_guard_rejects_missing_denied_and_symlink_directories_and_readonly_stays
     }
     let mut review = args;
     review["readonly"] = json!(true);
+    // readonly with an explicit agent mode is rejected, never silently quick.
+    let rejected = mcp.call("mesh_ask", review.clone());
+    assert_eq!(rejected["isError"], true);
+    assert!(mcp_text(&rejected).contains("[invalid_request]"));
+    review.as_object_mut().unwrap().remove("mode");
     let routed = mcp_json(&mcp.call("mesh_ask", review));
     assert!(routed.get("job_id").is_none());
     let output: Value = serde_json::from_str(routed["output"].as_str().unwrap()).unwrap();

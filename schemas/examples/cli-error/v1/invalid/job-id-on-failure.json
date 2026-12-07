@@ -1,0 +1,1 @@
+{"error":{"code":"internal","config":"/path/to/ws/octomesh.toml","db":"/path/to/ws/.octomesh/state.db","job_id":"00000000-0000-4000-8000-000000000000","message":"Failed to start job worker"},"schema_version":"cli-error/1"}
