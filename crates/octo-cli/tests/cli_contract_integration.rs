@@ -47,10 +47,13 @@ else:
 const SENTINEL: &str = "SENTINEL_SYNTHETIC_7f3a";
 const MCP_DEADLINE: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 struct Env {
-    _root: TempDir,
+    _root: std::rc::Rc<TempDir>,
     home: PathBuf,
     ws: PathBuf,
+    /// `$XDG_CONFIG_HOME` for every command, selecting a config profile.
+    xdg: Option<PathBuf>,
 }
 
 impl Env {
@@ -63,9 +66,18 @@ impl Env {
         fs::create_dir_all(&ws).unwrap();
         write_config(&ws.join("octomesh.toml"), "solo");
         Self {
-            _root: root,
+            _root: std::rc::Rc::new(root),
             home,
             ws,
+            xdg: None,
+        }
+    }
+
+    /// The same home and workspace with `$XDG_CONFIG_HOME` set to `xdg`.
+    fn profile(&self, xdg: &Path) -> Self {
+        Self {
+            xdg: Some(xdg.to_owned()),
+            ..self.clone()
         }
     }
 
@@ -76,6 +88,9 @@ impl Env {
             .env("HOME", &self.home)
             .env("RUST_LOG", "warn")
             .current_dir(cwd);
+        if let Some(xdg) = &self.xdg {
+            cmd.env("XDG_CONFIG_HOME", xdg);
+        }
         cmd
     }
 
@@ -944,6 +959,61 @@ fn upgrade_keeps_a_populated_cwd_store_for_a_workspace_subdirectory() {
     let legacy = sub.join(".octomesh/state.db");
     let job_id = seed_legacy_store(&env, &sub, &legacy);
     assert_unchanged_commands_read(&env, &sub, &legacy, &job_id);
+}
+
+/// Two config profiles (`$XDG_CONFIG_HOME`) share one home and workspace
+/// directory but have their own global config and DB. Profile A's workspace
+/// choice must not hide profile B's populated former store.
+#[test]
+fn one_profiles_workspace_choice_keeps_another_profiles_store() {
+    let env = Env::new();
+    let xdg_a = env.home.join("profile-a");
+    let xdg_b = env.home.join("profile-b");
+    write_config(&xdg_a.join("octomesh/octomesh.toml"), "solo");
+    write_config(&xdg_b.join("octomesh/octomesh.toml"), "solo");
+    let (a, b) = (env.profile(&xdg_a), env.profile(&xdg_b));
+    let sub = env.ws.join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    let b_db = xdg_b.join("octomesh/state.db");
+    let job_id = seed_legacy_store(&b, &sub, &b_db);
+
+    // Profile A's global store is unused, so A chooses the workspace store.
+    let out = a.octo(&sub).args(["status", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["db_source"], "workspace", "{status}");
+
+    // Profile B's unchanged commands still read its populated store.
+    let out = b
+        .octo(&sub)
+        .args(["inbox", "--peer", "solo"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("(unread: 1)"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("before the upgrade"),
+        "{}",
+        stdout(&out)
+    );
+    let out = b
+        .octo(&sub)
+        .args(["job", "result", &job_id])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"]["state"], "succeeded", "{result}");
+    assert_eq!(result["outcome"]["result"]["output"], "done: hello");
+    let out = b.octo(&sub).args(["status", "--json"]).output().unwrap();
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["db"], b_db.to_str().unwrap(), "{status}");
+    assert_eq!(status["db_source"], "legacy", "{status}");
+
+    // Profile A keeps the workspace store after B's lookups.
+    let out = a.octo(&sub).args(["status", "--json"]).output().unwrap();
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["db_source"], "workspace", "{status}");
 }
 
 #[test]

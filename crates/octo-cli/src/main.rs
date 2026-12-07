@@ -335,12 +335,14 @@ fn store_in_use(db: &Path) -> bool {
 /// empty and job ids become unknown. The former store is kept until the caller
 /// selects a store explicitly or moves the former one away.
 ///
-/// The check is made once per invocation directory and former store: when the
-/// former store is unused and the workspace store is chosen, that choice is
-/// recorded in the workspace's `.octomesh/` directory for both the cwd and the
-/// former store. Otherwise the first unrelated write to the former store (for
-/// example an `octo send` from outside the workspace) would move this caller
-/// off the workspace store and make its running jobs unknown.
+/// The check is made once per former store: when the former store is unused
+/// and the workspace store is chosen, that choice is recorded in the
+/// workspace's `.octomesh/` directory under the former store's key. Otherwise
+/// the first unrelated write to the former store (for example an `octo send`
+/// from outside the workspace) would move this caller off the workspace store
+/// and make its running jobs unknown. The choice is scoped to that former
+/// store only: another profile (a different global config and DB) using the
+/// same directory still gets its own check, so its populated store is kept.
 fn legacy_store(
     cwd: &Path,
     ancestor: &Path,
@@ -358,25 +360,30 @@ fn legacy_store(
     if same_file(&db, &workspace) {
         return None;
     }
-    let keys = choice_keys(cwd, &db);
-    if workspace_chosen(&workspace, &keys) {
+    let key = choice_key(&db);
+    if workspace_chosen(&workspace, &key) {
         return None;
     }
     if store_in_use(&db) {
         return Some((config, config_source, db));
     }
-    record_workspace_choice(&workspace, &keys);
+    record_workspace_choice(&workspace, &key);
     None
 }
 
 /// Name of the file in a workspace's `.octomesh/` directory that records the
-/// invocation directories and former default stores for which implicit
-/// discovery already chose the workspace store. Entries are NUL-terminated.
+/// former default stores for which implicit discovery already chose the
+/// workspace store. Entries are NUL-terminated.
+///
+/// Earlier builds also wrote unqualified `dir:` entries for the invocation
+/// directory. They are ignored: a directory alone does not say which former
+/// store was checked, so it must not hide another profile's populated store.
 const STORE_CHOICES: &str = "implicit-store-choices";
 
-/// Stable entries for `cwd` and the former store `db`: paths resolved through
-/// symlinks where they exist, so the same choice is found from every alias.
-fn choice_keys(cwd: &Path, db: &Path) -> [Vec<u8>; 2] {
+/// The stable entry for the former store `db`: its path resolved through
+/// symlinks where the directory exists, so the same choice is found from every
+/// alias and from every directory that shares this former store.
+fn choice_key(db: &Path) -> Vec<u8> {
     let db = match (db.parent(), db.file_name()) {
         (Some(parent), Some(name)) => parent
             .canonicalize()
@@ -384,9 +391,7 @@ fn choice_keys(cwd: &Path, db: &Path) -> [Vec<u8>; 2] {
             .unwrap_or_else(|_| db.to_owned()),
         _ => db.to_owned(),
     };
-    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-    let entry = |kind: &[u8], path: &Path| [kind, &choice_path_bytes(path)].concat();
-    [entry(b"dir:", &cwd), entry(b"store:", &db)]
+    [b"store:".as_slice(), &choice_path_bytes(&db)].concat()
 }
 
 /// The NUL-free byte form of `path` inside a store-choice entry: the raw
@@ -419,19 +424,19 @@ fn hex_wide_units(units: impl IntoIterator<Item = u16>) -> Vec<u8> {
         .collect()
 }
 
-/// Whether implicit discovery already chose `workspace_store` for one of `keys`.
-fn workspace_chosen(workspace_store: &Path, keys: &[Vec<u8>]) -> bool {
+/// Whether implicit discovery already chose `workspace_store` for the former
+/// store with entry `key`.
+fn workspace_chosen(workspace_store: &Path, key: &[u8]) -> bool {
     let Ok(raw) = fs::read(workspace_store.with_file_name(STORE_CHOICES)) else {
         return false;
     };
-    raw.split(|b| *b == 0)
-        .any(|entry| keys.iter().any(|key| key.as_slice() == entry))
+    raw.split(|b| *b == 0).any(|entry| entry == key)
 }
 
-/// Record that implicit discovery chose `workspace_store` for `keys`. Best
-/// effort: when the workspace directory is not writable the choice is
-/// re-evaluated on the next invocation.
-fn record_workspace_choice(workspace_store: &Path, keys: &[Vec<u8>]) {
+/// Record that implicit discovery chose `workspace_store` for the former store
+/// with entry `key`. Best effort: when the workspace directory is not writable
+/// the choice is re-evaluated on the next invocation.
+fn record_workspace_choice(workspace_store: &Path, key: &[u8]) {
     use std::io::Write as _;
     let Some(dir) = workspace_store.parent() else {
         return;
@@ -439,11 +444,8 @@ fn record_workspace_choice(workspace_store: &Path, keys: &[Vec<u8>]) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
-    let mut entries = Vec::new();
-    for key in keys {
-        entries.extend_from_slice(key);
-        entries.push(0);
-    }
+    let mut entries = key.to_vec();
+    entries.push(0);
     if let Ok(mut file) = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -2326,21 +2328,40 @@ mod tests {
         let cwd = root.join(OsString::from_vec(b"w\xffork".to_vec()));
         fs::create_dir(&cwd).unwrap();
         let former = cwd.join(".octomesh").join("state.db");
-        let [dir_key, store_key] = choice_keys(&cwd, &former);
-        assert_eq!(dir_key, [b"dir:", cwd.as_os_str().as_bytes()].concat());
-        assert_eq!(
-            store_key,
-            [b"store:", former.as_os_str().as_bytes()].concat()
-        );
+        let key = choice_key(&former);
+        assert_eq!(key, [b"store:", former.as_os_str().as_bytes()].concat());
 
         let workspace = root.join(".octomesh").join("state.db");
-        let keys = [dir_key, store_key];
-        assert!(!workspace_chosen(&workspace, &keys));
-        record_workspace_choice(&workspace, &keys);
-        assert!(workspace_chosen(&workspace, &keys[..1]));
-        assert!(workspace_chosen(&workspace, &keys[1..]));
-        let other = choice_keys(&root, &root.join("state.db"));
+        assert!(!workspace_chosen(&workspace, &key));
+        record_workspace_choice(&workspace, &key);
+        assert!(workspace_chosen(&workspace, &key));
+        let other = choice_key(&root.join("state.db"));
         assert!(!workspace_chosen(&workspace, &other));
+    }
+
+    /// A choice recorded for one former store, or an unqualified directory
+    /// entry an earlier build wrote, never counts for a different former store
+    /// reached from the same directory (another profile's global DB).
+    #[cfg(unix)]
+    #[test]
+    fn store_choice_is_scoped_to_the_former_store() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("ws/sub");
+        let profile_a = root.join("a/octomesh");
+        let profile_b = root.join("b/octomesh");
+        for dir in [&cwd, &profile_a, &profile_b] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let workspace = root.join("ws/.octomesh/state.db");
+        let earlier_dir_entry = [b"dir:", cwd.as_os_str().as_bytes()].concat();
+        record_workspace_choice(&workspace, &earlier_dir_entry);
+        let key_a = choice_key(&profile_a.join("state.db"));
+        record_workspace_choice(&workspace, &key_a);
+        assert!(workspace_chosen(&workspace, &key_a));
+        let key_b = choice_key(&profile_b.join("state.db"));
+        assert!(!workspace_chosen(&workspace, &key_b));
     }
 
     /// The non-Unix key encoding never emits NUL (the entry separator) and

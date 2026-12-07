@@ -44,6 +44,8 @@ All notable changes are recorded here ([Keep a Changelog](https://keepachangelog
   When the workspace store is chosen instead, the choice is recorded in
   `<workspace>/.octomesh/implicit-store-choices`, so a later write to the
   former store does not move the caller or make its running jobs unknown.
+  The record is scoped to that former store, so another config profile using
+  the same directory with its own populated global store keeps that store.
   A store pinned with `--db` / `$OCTOMESH_DB` but no `--config` keeps the
   global config it was routed by before (with a stderr warning), whatever its
   path, including the workspace's `.octomesh/state.db`, so a pinned script

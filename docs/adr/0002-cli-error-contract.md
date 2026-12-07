@@ -77,9 +77,10 @@ in a workspace subdirectory. A former default store that still holds data
 keeps being used, with a stderr warning, until the caller selects a store
 explicitly or moves the former one away, so an upgrade never silently
 switches an existing caller to an empty blackboard. The check is made once
-per directory and former store; choosing the workspace store is recorded in
-`<workspace>/.octomesh/implicit-store-choices`, so a later write to the former
-store does not switch the caller back. A caller that selects a store
+per former store; choosing the workspace store is recorded in
+`<workspace>/.octomesh/implicit-store-choices` under that store's canonical
+path, so a later write to the former store does not switch the caller back,
+and another profile whose former store differs is still checked. A caller that selects a store
 explicitly (`--db` or `$OCTOMESH_DB`) but not the config keeps the global
 config an older binary paired with it, whatever the store's path, so its
 routing never changes silently either.

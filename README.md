@@ -310,11 +310,14 @@ workspace store it would otherwise use; `octo status` shows the source
 ids. To switch to the workspace store, pass `--db` or set `$OCTOMESH_DB`, or
 move the former store (and its `.jobs` directory) away once its jobs have
 finished. A missing or empty former store never blocks ancestor discovery.
-The check is made once: when the former store is missing or empty and the
-workspace store is chosen, `octo` records that choice (for the directory and
-the former store) in `<workspace>/.octomesh/implicit-store-choices`, so a
-later unrelated write to the former store (for example an `octo send` from
-outside the workspace) does not move the caller and its running jobs to it.
+The check is made once per former store: when the former store is missing or
+empty and the workspace store is chosen, `octo` records that choice for that
+former store in `<workspace>/.octomesh/implicit-store-choices`, so a later
+unrelated write to the former store (for example an `octo send` from outside
+the workspace) does not move the caller and its running jobs to it. The
+choice applies only to that former store: another config profile (for
+example a different `$XDG_CONFIG_HOME` with its own global DB) working in the
+same directory is checked separately and keeps its populated store.
 An explicit `--config` without `--db` still uses `./.octomesh/state.db`.
 A script that pins a store with `--db` or `$OCTOMESH_DB` but not the config
 keeps the global config it was routed by before, so its roles and peers do
