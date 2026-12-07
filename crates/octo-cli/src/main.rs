@@ -33,8 +33,8 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Path to the SQLite blackboard (default: $OCTOMESH_DB, else <workspace>/.octomesh/state.db
-    /// for a workspace config, or state.db next to an env or global config)
+    /// Path to the SQLite blackboard (default: $OCTOMESH_DB, else .octomesh/state.db in the
+    /// workspace of a workspace config, or state.db next to an env or global config)
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
